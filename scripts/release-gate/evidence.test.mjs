@@ -19,8 +19,8 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  CI_RUN_SCHEMA, ENVELOPE_FILE, MANIFEST_FILE, PATH_SCHEMA, PAYLOAD_TYPE, buildManifest, bundleDecision,
-  commitMatches, compareTotals, decideRelease, overridePhrase, pae, parseActors, parseKeys,
+  CI_RUN_SCHEMA, ENVELOPE_FILE, MANIFEST_FILE, PATH_SCHEMA, PAYLOAD_TYPE, REQUIRED_END, REQUIRED_START, buildManifest,
+  bundleDecision, commitMatches, compareTotals, decideRelease, neededPaths, overridePhrase, pae, parseActors, parseKeys,
   parseRequiredPaths, parseRequiredSteps, requiredStepProblems, sixteenGbMentions, stepsPass, verifyBundle,
 } from './evidence.mjs';
 
@@ -43,6 +43,18 @@ const REQUIRED = `# Release gate
   - \`run fix node-deps\`
 <!-- release-gate:required-steps:end -->
 `;
+
+// The same document with a sentence where the paths were, as
+// docs/RELEASE_GATE.md is while no rule is in force.
+const NO_RULES = `${REQUIRED.slice(0, REQUIRED.indexOf(REQUIRED_START) + REQUIRED_START.length)}
+No path is required.
+${REQUIRED.slice(REQUIRED.indexOf(REQUIRED_END))}`;
+const NO_RULES_ERROR = /lists no path: the release gate has no rules in force/;
+
+// The same document listing only the path that is required when the public
+// copy names 16 GB.
+const CONDITIONAL_ONLY = REQUIRED.replace('- `A-x86`: Tier A on x86_64\n- `C1-local`: Tier C, local models\n', '');
+const NONE_APPLIES_ERROR = /lists no path that applies \(.*16 GB.*\): the release gate has no rules in force/;
 
 function makeKey() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -174,12 +186,16 @@ test('the required paths come from the block in RELEASE_GATE.md, the 16 GB ones 
   assert.deepEqual(parseRequiredPaths(REQUIRED), [
     { name: 'A-x86', when: 'always' }, { name: 'C1-local', when: 'always' }, { name: 'C2-local', when: 'sixteen-gb' },
   ]);
-  assert.throws(() => parseRequiredPaths('# nothing'), /required-paths block/);
-  const real = parseRequiredPaths(readFileSync(path.join(REPO, 'docs', 'RELEASE_GATE.md'), 'utf8'));
-  const always = real.filter((entry) => entry.when === 'always').map((entry) => entry.name);
-  assert.deepEqual(always, ['A-x86', 'A-arm', 'C1-local', 'C1-claude-code', 'C1-codex', 'C1-openrouter', 'C1-service',
-    'C1-workbench-webkit', 'C1-recovery', 'C1-real-repo', 'C1-browser-webkit', 'D1']);
-  assert.ok(real.some((entry) => entry.name.startsWith('C2-') && entry.when === 'sixteen-gb'));
+  assert.throws(() => parseRequiredPaths('# nothing'), /required-paths block .* is missing/);
+  // A block that lists no path is an error, not an empty list, whether it
+  // is empty or holds a sentence.
+  assert.throws(() => parseRequiredPaths(NO_RULES), NO_RULES_ERROR);
+  assert.throws(() => parseRequiredPaths(`${REQUIRED_START}\n${REQUIRED_END}\n`), NO_RULES_ERROR);
+  // No rule is in force since 2026-12-10: the real document keeps both
+  // markers and requires no path, and that is refused.
+  const real = readFileSync(path.join(REPO, 'docs', 'RELEASE_GATE.md'), 'utf8');
+  assert.ok(real.indexOf(REQUIRED_START) >= 0 && real.indexOf(REQUIRED_END) > real.indexOf(REQUIRED_START));
+  assert.throws(() => parseRequiredPaths(real), NO_RULES_ERROR);
 });
 
 test('the steps each path must show come from their block in RELEASE_GATE.md, and the gate scripts record each by that name', () => {
@@ -189,13 +205,13 @@ test('the steps each path must show come from their block in RELEASE_GATE.md, an
   assert.throws(() => parseRequiredSteps(block('  - `a step`')), /under no path/);
   assert.throws(() => parseRequiredSteps(block('- `C1-local`\n- `C1-local`')), /listed twice/);
   assert.throws(() => parseRequiredSteps(block('- `C1-local`\nsome prose')), /neither a path nor a step/);
-  // The real list: every path it names is a required path, each names at
-  // least one step, and each step is a whole quoted string in the script
-  // that records that path (or lib.sh), so a renamed step cannot go
-  // unnoticed, and a step another path records under a longer name does
-  // not count.
+  // The real list: each path it names has at least one step, and each
+  // step is a whole quoted string in the script that records that path (or
+  // lib.sh), so a renamed step cannot go unnoticed, and a step another
+  // path records under a longer name does not count. The document
+  // requires no path while no rule is in force, so there is no list of
+  // required paths to hold these names against.
   const markdown = readFileSync(path.join(REPO, 'docs', 'RELEASE_GATE.md'), 'utf8');
-  const paths = parseRequiredPaths(markdown).map((entry) => entry.name);
   const source = (file) => readFileSync(path.join(HERE, file), 'utf8');
   const recordedBy = (name) => `${source(/^(A-|D)/.test(name) ? 'newuser-linux.sh' : 'newuser-mac.sh')}\n${source('lib.sh')}`;
   const quoted = (text, step) => text.includes(`"${step}"`) || text.includes(`'${step}'`);
@@ -203,7 +219,6 @@ test('the steps each path must show come from their block in RELEASE_GATE.md, an
   const real = parseRequiredSteps(markdown);
   assert.ok(real.size > 0);
   for (const [name, steps] of real) {
-    assert.ok(paths.includes(name), `${name} has required steps but is not a required path`);
     assert.ok(steps.length > 0, `${name} lists no step`);
     const text = recordedBy(name);
     for (const step of steps) assert.ok(quoted(text, step), `${name}: its gate script records no step named ${JSON.stringify(step)}`);
@@ -458,6 +473,116 @@ test('the override passes a failing gate only from workflow_dispatch with the ex
   assert.equal(overridden.status, 'overridden');
   assert.match(overridden.lines[0], /OVERRIDDEN for v1\.5\.0 .* by founder, listed in \.axocoatl\/gate-override-actors, who typed the override phrase/);
   assert.ok(overridden.lines.includes('Missing evidence for: A-x86, C1-local'));
+});
+
+test('a document that requires no path refuses every release, even with a signed bundle that passed, and only the listed override gets past it', () => {
+  const { root, commit } = makeRepo();
+  const key = makeKey();
+  trust(root, key);
+  allowOverride(root, 'founder');
+  const dir = writeBundle(root, commit, passingPaths(commit), key);
+  const tag = commitAll(root);
+  // With paths listed this bundle passes. With none listed it is refused,
+  // and the reason is the missing rules, not missing evidence.
+  assert.equal(decide(root, tag).status, 'pass');
+  const none = path.join(scratch, `no-rules-${counter}.md`);
+  writeFileSync(none, NO_RULES);
+  const refused = decide(root, tag, { requiredFile: none });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.status, 'fail');
+  assert.match(refused.lines[0], /^New-user gate: FAIL for v1\.5\.0 .* Release publication is refused/);
+  assert.ok(refused.lines.some((line) => NO_RULES_ERROR.test(line)), refused.lines.join('\n'));
+  assert.ok(!refused.lines.some((line) => line.startsWith('Missing evidence for')), refused.lines.join('\n'));
+  // The override works as before: only from workflow_dispatch, with the
+  // exact phrase, by a listed login.
+  const phrase = { requiredFile: none, override: overridePhrase(VERSION) };
+  assert.equal(decide(root, tag, { ...phrase, event: 'push', actor: 'founder' }).ok, false);
+  assert.equal(decide(root, tag, { ...phrase, event: 'workflow_dispatch', actor: 'someone-else' }).ok, false);
+  assert.equal(decide(root, tag, { requiredFile: none, override: 'publish anyway', event: 'workflow_dispatch', actor: 'founder' }).ok, false);
+  const overridden = decide(root, tag, { ...phrase, event: 'workflow_dispatch', actor: 'founder' });
+  assert.equal(overridden.ok, true);
+  assert.equal(overridden.status, 'overridden');
+  assert.ok(overridden.lines.some((line) => NO_RULES_ERROR.test(line)), overridden.lines.join('\n'));
+  // The real document is such a document.
+  const real = decide(root, tag, { requiredFile: path.join(REPO, 'docs', 'RELEASE_GATE.md') });
+  assert.equal(real.status, 'fail');
+  assert.ok(real.lines.some((line) => NO_RULES_ERROR.test(line)), real.lines.join('\n'));
+  // collect-evidence.sh's check (verify-bundle --required) is an error too.
+  const keys = path.join(scratch, `keys-${counter}`);
+  writeFileSync(keys, `${key.line}\n`);
+  const bundle = spawnSync(process.execPath, [path.join(HERE, 'evidence.mjs'), 'verify-bundle', dir, '--keys', keys,
+    '--required', none, '--root', root], { encoding: 'utf8' });
+  assert.equal(bundle.status, 2, bundle.stdout);
+  assert.match(bundle.stderr, NO_RULES_ERROR);
+  // check-evidence.mjs exits 1, and 0 only with the listed login's override.
+  const check = (...args) => spawnSync(process.execPath, [path.join(HERE, 'check-evidence.mjs'), '--root', root, '--required', none,
+    '--version', VERSION, '--tag-commit', tag, ...args], { encoding: 'utf8' });
+  const refusal = check();
+  assert.equal(refusal.status, 1, refusal.stdout + refusal.stderr);
+  assert.match(refusal.stdout, NO_RULES_ERROR);
+  assert.equal(check('--override', overridePhrase(VERSION), '--event', 'push', '--actor', 'founder', '--triggering-actor', 'founder').status, 1);
+  assert.equal(check('--override', overridePhrase(VERSION), '--event', 'workflow_dispatch', '--actor', 'someone-else', '--triggering-actor', 'someone-else').status, 1);
+  const passed = check('--override', overridePhrase(VERSION), '--event', 'workflow_dispatch', '--actor', 'founder', '--triggering-actor', 'founder');
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+  assert.match(passed.stdout, /^New-user gate: OVERRIDDEN for v1\.5\.0/);
+});
+
+test('a document whose listed paths are all conditional refuses every release while the condition is not met, and requires them once it is', () => {
+  assert.deepEqual(parseRequiredPaths(CONDITIONAL_ONLY), [{ name: 'C2-local', when: 'sixteen-gb' }]);
+  // The public copy does not name 16 GB, so no listed path applies and
+  // nothing would be checked. That is refused like an empty block, whether
+  // the signed bundle holds paths that passed, no path, or one that failed.
+  const key = makeKey();
+  for (const paths of [(commit) => passingPaths(commit), () => ({}), (commit) => ({ 'C1-local': pathEvidence('C1-local', commit, { pass: false }) })]) {
+    const { root, commit } = makeRepo();
+    trust(root, key);
+    allowOverride(root, 'founder');
+    const dir = writeBundle(root, commit, paths(commit), key);
+    const tag = commitAll(root);
+    const conditional = path.join(scratch, `conditional-only-${counter}.md`);
+    writeFileSync(conditional, CONDITIONAL_ONLY);
+    assert.deepEqual(sixteenGbMentions(root), []);
+    assert.throws(() => neededPaths(root, conditional), NONE_APPLIES_ERROR);
+    const refused = decide(root, tag, { requiredFile: conditional });
+    assert.equal(refused.ok, false, refused.lines.join('\n'));
+    assert.equal(refused.status, 'fail');
+    assert.match(refused.lines[0], /^New-user gate: FAIL for v1\.5\.0 .* Release publication is refused/);
+    assert.ok(refused.lines.some((line) => NONE_APPLIES_ERROR.test(line)), refused.lines.join('\n'));
+    // Only the listed login's typed override, from a manual run, passes it.
+    const phrase = { requiredFile: conditional, override: overridePhrase(VERSION) };
+    assert.equal(decide(root, tag, { ...phrase, event: 'push', actor: 'founder' }).ok, false);
+    assert.equal(decide(root, tag, { ...phrase, event: 'workflow_dispatch', actor: 'someone-else' }).ok, false);
+    assert.equal(decide(root, tag, { ...phrase, event: 'workflow_dispatch', actor: 'founder' }).status, 'overridden');
+    // verify-bundle --required (collect-evidence.sh) and check-evidence.mjs
+    // decide the same way.
+    const keys = path.join(scratch, `keys-${counter}`);
+    writeFileSync(keys, `${key.line}\n`);
+    const bundle = spawnSync(process.execPath, [path.join(HERE, 'evidence.mjs'), 'verify-bundle', dir, '--keys', keys,
+      '--required', conditional, '--root', root], { encoding: 'utf8' });
+    assert.equal(bundle.status, 2, bundle.stdout);
+    assert.match(bundle.stderr, NONE_APPLIES_ERROR);
+    const check = spawnSync(process.execPath, [path.join(HERE, 'check-evidence.mjs'), '--root', root, '--required', conditional,
+      '--version', VERSION, '--tag-commit', tag], { encoding: 'utf8' });
+    assert.equal(check.status, 1, check.stdout + check.stderr);
+    assert.match(check.stdout, NONE_APPLIES_ERROR);
+  }
+  // Once the public copy names 16 GB the same document requires C2-local:
+  // a bundle without it is refused for the missing evidence, one with it
+  // passes.
+  const { root, commit } = makeRepo({ readme: '# product\n\nRuns on a 16 GB Mac.\n' });
+  trust(root, key);
+  const conditional = path.join(scratch, `conditional-only-${counter}.md`);
+  writeFileSync(conditional, CONDITIONAL_ONLY);
+  assert.deepEqual(neededPaths(root, conditional).needed, ['C2-local']);
+  writeBundle(root, commit, passingPaths(commit), key);
+  const without = decide(root, commitAll(root), { requiredFile: conditional });
+  assert.equal(without.ok, false);
+  assert.ok(without.lines.includes('Missing evidence for: C2-local'), without.lines.join('\n'));
+  rmSync(path.join(root, 'release-evidence'), { recursive: true });
+  writeBundle(root, commit, { 'C2-local': pathEvidence('C2-local', commit) }, key);
+  const withC2 = decide(root, commitAll(root, 'C2 evidence'), { requiredFile: conditional });
+  assert.equal(withC2.status, 'pass', withC2.lines.join('\n'));
+  assert.ok(withC2.lines.includes('  C2-local: pass'), withC2.lines.join('\n'));
 });
 
 test('only a login listed in .axocoatl/gate-override-actors may override, as actor and as the one who ran it', () => {

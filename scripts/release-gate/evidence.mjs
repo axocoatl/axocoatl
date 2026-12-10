@@ -27,7 +27,8 @@
 //            without --required every path in the bundle must pass; with
 //            it, the bundle passes when it verifies and every required path
 //            passes with every step that file requires of it (other failing
-//            paths are warnings), as release.yml decides
+//            paths are warnings), as release.yml decides; a file that lists
+//            no required path, or none that applies, is an error (exit 2)
 //   compare <previous-path.json> <path.json>   time and download vs the
 //            previous release, flagging growth over 20%
 
@@ -334,7 +335,9 @@ export function parseRequiredPaths(markdown) {
     if (!PATH_NAME.test(match[1])) throw new Error(`invalid gate path name ${JSON.stringify(match[1])}`);
     required.push({ name: match[1], when: match[2].includes(SIXTEEN_GB_CONDITION) ? 'sixteen-gb' : 'always' });
   }
-  if (required.length === 0) throw new Error('the required-paths block lists no path');
+  if (required.length === 0) {
+    throw new Error('the required-paths block lists no path: the release gate has no rules in force. Write the required paths in docs/RELEASE_GATE.md before a release');
+  }
   return required;
 }
 
@@ -483,18 +486,20 @@ export function parseActors(text) {
 /**
  * The paths a release needs: every `always` path, and the C2 paths when the
  * public copy names 16 GB, with the steps each must show. Returns
- * `{ needed, mentions, requiredSteps }`.
+ * `{ needed, mentions, requiredSteps }`. A list in which no path applies is
+ * an error, as a block that lists no path is: with nothing needed, any
+ * signed bundle would pass.
  */
 export function neededPaths(root, requiredFile) {
   const markdown = readFileSync(requiredFile, 'utf8');
   const required = parseRequiredPaths(markdown);
   const requiredSteps = parseRequiredSteps(markdown);
   const mentions = sixteenGbMentions(root);
-  return {
-    needed: required.filter((entry) => entry.when === 'always' || mentions.length > 0).map((entry) => entry.name),
-    mentions,
-    requiredSteps,
-  };
+  const needed = required.filter((entry) => entry.when === 'always' || mentions.length > 0).map((entry) => entry.name);
+  if (needed.length === 0) {
+    throw new Error('the required-paths block lists no path that applies (each one it lists is required only when the public copy names 16 GB, and the copy does not name it): the release gate has no rules in force. Write the required paths in docs/RELEASE_GATE.md before a release');
+  }
+  return { needed, mentions, requiredSteps };
 }
 
 /**

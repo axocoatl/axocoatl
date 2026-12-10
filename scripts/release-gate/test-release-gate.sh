@@ -1119,12 +1119,11 @@ fi
   grep -qx '    paths=local,claude-code,codex,openrouter,service,workbench,workbench-chromium,recovery,real-repo' "$mac"
   # Every C1 path has its runner: interactive new-user paths belong in
   # this list; the full WebKit suite has its own archive-bound script.
-  for required in $(EVIDENCE_JS="$script_dir/evidence.mjs" node -e '
-      import(process.env.EVIDENCE_JS).then((m) => {
-        const doc = require("fs").readFileSync(process.argv[1], "utf8");
-        console.log(m.parseRequiredPaths(doc).filter((p) => p.name.startsWith("C1-")).map((p) => p.name.slice(3)).join(" "));
-      });' "$repo_root/docs/RELEASE_GATE.md"); do
-    if [ "$required" = browser-webkit ]; then
+  # The names are fixed here, the C1 paths docs/RELEASE_GATE.md required
+  # through 1.5.3: it requires no path while no rule is in force, so there
+  # is no list to read them from.
+  for c1_path in local claude-code codex openrouter service workbench-webkit recovery real-repo browser-webkit; do
+    if [ "$c1_path" = browser-webkit ]; then
       browser="$script_dir/browser-webkit-mac.sh"
       grep -q 'label=C1-browser-webkit' "$browser"
       grep -q 'AXO_BROWSER_ENGINE=webkit' "$browser"
@@ -1137,8 +1136,8 @@ fi
     defaults=",$(sed -n 's/^    paths=\(local,claude-code.*\)$/\1/p' "$mac"),"
     defaults=${defaults//,workbench,/,workbench-webkit,}
     case "$defaults" in
-      *",$required,"*) ;;
-      *) echo "the required path C1-$required is not in newuser-mac.sh's default paths" >&2; exit 1 ;;
+      *",$c1_path,"*) ;;
+      *) echo "the path C1-$c1_path is not in newuser-mac.sh's default paths" >&2; exit 1 ;;
     esac
   done
   # Source Control may show Last turn N >= 1 (a writer that also edits a
@@ -1527,7 +1526,24 @@ done
   set -e
   repo="$work/collect-repo"
   mkdir -p "$repo/docs" "$repo/.axocoatl" "$repo/scripts"
-  cp "$repo_root/docs/RELEASE_GATE.md" "$repo/docs/"
+  # docs/RELEASE_GATE.md requires no path while no rule is in force, so
+  # collecting and the decision are tested against a copy that does: the
+  # real document with every path its steps block names, and the WebKit
+  # browser path, listed between the markers. The real document's own
+  # refusal is checked at the end of this case.
+  EVIDENCE_JS="$script_dir/evidence.mjs" node -e '
+    import(process.env.EVIDENCE_JS).then((m) => {
+      const fs = require("fs");
+      const text = fs.readFileSync(process.argv[1], "utf8");
+      const start = text.indexOf(m.REQUIRED_START);
+      const end = text.indexOf(m.REQUIRED_END);
+      if (start < 0 || end < start) throw new Error("docs/RELEASE_GATE.md has no required-paths block");
+      const names = [...m.parseRequiredSteps(text).keys(), "C1-browser-webkit"];
+      const list = names.map((name) => "- `" + name + "`").join("\n");
+      const listed = text.slice(0, start + m.REQUIRED_START.length) + "\n" + list + "\n" + text.slice(end);
+      if (m.parseRequiredPaths(listed).length !== names.length) throw new Error("the test document does not list its paths");
+      fs.writeFileSync(process.argv[2], listed);
+    });' "$repo_root/docs/RELEASE_GATE.md" "$repo/docs/RELEASE_GATE.md"
   printf '# product\n' >"$repo/README.md"
   git init -q -b main "$repo"
   git -C "$repo" -c user.name=t -c user.email=t@example.invalid add -A
@@ -1689,6 +1705,44 @@ GH
     fi
     grep -q 'manifest.dsse.json is missing\|no gate key' "$work/check.log"
   fi
+  # No rule is in force: with the real document, which requires no path,
+  # the check refuses whatever the bundle holds, and only the typed
+  # override of a listed login, from a manual run, passes it.
+  cp "$repo_root/docs/RELEASE_GATE.md" "$repo/docs/RELEASE_GATE.md"
+  printf 'founder\n' >"$repo/.axocoatl/gate-override-actors"
+  tag=$(git -C "$repo" rev-parse HEAD)
+  if node "$script_dir/check-evidence.mjs" --root "$repo" --version 1.5.0 --tag-commit "$tag" >"$work/no-rules.log" 2>&1; then
+    echo "a document that requires no path let a release pass" >&2
+    exit 1
+  fi
+  grep -q 'the release gate has no rules in force' "$work/no-rules.log" || { cat "$work/no-rules.log" >&2; exit 1; }
+  if node "$script_dir/check-evidence.mjs" --root "$repo" --version 1.5.0 --tag-commit "$tag" \
+    --override 'publish v1.5.0 without the new-user gate' --event push --actor founder --triggering-actor founder >"$work/no-rules-push.log" 2>&1; then
+    echo "with no path required, the override passed from a push" >&2
+    exit 1
+  fi
+  if node "$script_dir/check-evidence.mjs" --root "$repo" --version 1.5.0 --tag-commit "$tag" \
+    --override 'publish v1.5.0 without the new-user gate' --event workflow_dispatch --actor someone --triggering-actor someone >"$work/no-rules-unlisted.log" 2>&1; then
+    echo "with no path required, an unlisted login overrode the gate" >&2
+    exit 1
+  fi
+  node "$script_dir/check-evidence.mjs" --root "$repo" --version 1.5.0 --tag-commit "$tag" \
+    --override 'publish v1.5.0 without the new-user gate' --event workflow_dispatch --actor founder --triggering-actor founder \
+    >"$work/no-rules-override.log" 2>&1 || { cat "$work/no-rules-override.log" >&2; exit 1; }
+  grep -q '^New-user gate: OVERRIDDEN for v1.5.0' "$work/no-rules-override.log"
+  if [ -n "$bin" ]; then
+    # A signed collect decides the same way: the bundle is written and
+    # signed, and it exits 1 naming the missing rules.
+    set +e
+    HOME="$sign_home" "$script_dir/collect-evidence.sh" --repo-root "$repo" --version 1.5.0 --commit "$commit" \
+      --from "$from" --replace --axocoatl "$bin" >"$work/collect-no-rules.log" 2>&1
+    status=$?
+    set -e
+    if [ "$status" != 1 ] || ! grep -q 'the release gate has no rules in force' "$work/collect-no-rules.log" || ! grep -q '^Next:' "$work/collect-no-rules.log"; then
+      cat "$work/collect-no-rules.log" >&2
+      exit 1
+    fi
+  fi
 )
 collect_status=$?
 if [ -n "$bin" ]; then
@@ -1697,7 +1751,7 @@ else
   signed="an unsigned bundle fails check-evidence (no axocoatl built)"
 fi
 if [ "$collect_status" = 0 ]; then
-  pass "collect-evidence.sh: takes Tier A only from the canonical repository's green ci.yml push run of the commit and records that run; refuses credential-looking files and secret file names; $signed"
+  pass "collect-evidence.sh: takes Tier A only from the canonical repository's green ci.yml push run of the commit and records that run; refuses credential-looking files and secret file names; $signed; the real document, which requires no path, is refused, and only the listed override passes it"
 else
   fail "collect-evidence.sh"
 fi

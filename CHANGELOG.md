@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Release process
+- Withdraw every required path of the release gate on 2026-12-10. No release rule
+  is in force until new ones are written in `docs/RELEASE_GATE.md`, which now lists
+  no required path. Meanwhile the release workflow's evidence check refuses to
+  publish, and the logged founder override is the only way past it. The gate
+  scripts, the evidence bundles and the CI jobs are kept, and public pages now date
+  their release-gate statements to the 1.5.0 gate.
+- The evidence check also refuses a required list in which every path is required
+  only when the public copy names 16 GB while the copy does not name it. Before,
+  such a list required nothing, and any bundle signed by a gate key passed it.
+
 ### Documentation
 - Correct sandbox and receipt-runtime claims across public pages: native Sessions
   use Podman, compatibility Sessions can opt into E2B Cloud, and the unaudited
