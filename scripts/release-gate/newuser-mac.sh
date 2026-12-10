@@ -21,7 +21,11 @@
 # Usage:
 #   newuser-mac.sh --release-dir DIR --site DIR [options]
 #     --release-dir DIR   the candidate's axocoatl-vX.Y.Z-<mac target>.tar.gz
-#                         (and .sha256): what the installer will download
+#                         (and .sha256): what the installer will download.
+#                         With --pr-repo, also its
+#                         axocoatl-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz (and
+#                         .sha256): the verifier the verify-receipt Action
+#                         runs, since the candidate's release is not published
 #     --site DIR          the staged marketing site (index.html, install.sh, ...)
 #     --machine C1|C2     C1: the main gate Mac; C2: the 16 GB Mac (default C1)
 #     --paths LIST        comma-separated, default for C1:
@@ -712,10 +716,19 @@ path_claude_code() {
 # keep_pr HERO: the hero command with --keep pr on the throwaway
 # repository, whose workflow is the docs' strict verify-receipt workflow
 # (the one for Keep as PR branches, which keeps require-receipt at its
-# default, true), pinned to the candidate commit. The Action must verify
-# this run's receipt: its log must say so, naming the run.
+# default, true), pinned to the candidate commit. Pinned to a release tag
+# the Action installs that release; the candidate's is not published, so
+# the workflow gives the Action the candidate's own verifier through its
+# `binary` input: the candidate's Linux x86_64 archive from --release-dir,
+# attached to a release of the throwaway repository and checked on the
+# runner against the SHA-256 the gate read here
+# (published-commands.mjs candidate-workflow). The Action must verify this
+# run's receipt with that verifier: its log must say both, naming the run
+# and the candidate's version.
 keep_pr() {
   local hero=$1 slug=${pr_repo#*/} clone="$work/pr-repo" url run head action_run log
+  local docs_page="$gate_repo/sites/docs/src/content/docs/workbench/receipts.mdx" strict="startsWith(github.head_ref, 'axocoatl/')"
+  local linux_archive="$release_dir/axocoatl-v$version-x86_64-unknown-linux-gnu.tar.gz" linux_sha candidate_release=gate-candidate
   if [ -z "$pr_repo" ]; then
     gate_skip "--keep pr to a throwaway repository, checked by the verify-receipt Action" "pass --pr-repo OWNER/axocoatl-gate-NAME"
     return
@@ -731,7 +744,7 @@ keep_pr() {
   rm -rf "$clone"
   gate_step "clone $pr_repo" -- gh repo clone "$pr_repo" "$clone" -- -q || return
   local workflow
-  workflow=$(node "$gate_commands_js" yaml-block "$gate_repo/sites/docs/src/content/docs/workbench/receipts.mdx" "startsWith(github.head_ref, 'axocoatl/')") \
+  workflow=$(node "$gate_commands_js" yaml-block "$docs_page" "$strict") \
     || { gate_record "the docs show the strict verify-receipt workflow" fail '' '' '' "no yaml block runs only on axocoatl/ branches"; return; }
   case "$workflow" in
     *verify-receipt@*) ;;
@@ -740,6 +753,20 @@ keep_pr() {
   case "$workflow" in
     *'require-receipt: false'*) gate_record "the docs show the strict verify-receipt workflow" fail '' '' '' 'it sets require-receipt: false'; return ;;
   esac
+  # The verifier the Action runs: the candidate's Linux archive, whose bytes
+  # are the ones its .sha256 file names.
+  if [ ! -f "$linux_archive" ] || [ ! -f "$linux_archive.sha256" ]; then
+    gate_record "the candidate's verifier for the verify-receipt Action" fail '' '' '' \
+      "--release-dir has no ${linux_archive##*/} with its .sha256: v$version is not published, so the Action cannot download it and must be given the candidate's own verifier"
+    return
+  fi
+  linux_sha=$(shasum -a 256 "$linux_archive" | awk '{print $1}')
+  if [ "$linux_sha" != "$(awk 'NR == 1 { print tolower($1) }' "$linux_archive.sha256")" ]; then
+    gate_record "the candidate's verifier for the verify-receipt Action" fail '' '' '' "${linux_archive##*/} does not have the SHA-256 its .sha256 file names"
+    return
+  fi
+  workflow=$(node "$gate_commands_js" candidate-workflow "$docs_page" "$strict" "$commit" "$candidate_release" "${linux_archive##*/}" "$linux_sha" 2>"$GATE_TMP/candidate-workflow.err") \
+    || { gate_record "the candidate's verifier for the verify-receipt Action" fail '' '' '' "$(tr '\n' ' ' <"$GATE_TMP/candidate-workflow.err")"; return; }
   (
     cd "$clone" || exit 1
     git checkout -q -B main
@@ -747,14 +774,20 @@ keep_pr() {
     cp -R "$gate_repo/tests/fixtures/newuser/node-deps/." .
     mkdir -p .axocoatl .github/workflows
     axocoatl receipt key >.axocoatl/receipt-keys
-    # The release is not tagged yet: point the Action at the candidate commit.
-    printf '%s' "$workflow" | sed -E "s#(actions/verify-receipt@)v[0-9][0-9A-Za-z.+-]*#\\1$commit#" >.github/workflows/verify-receipt.yml
+    # The release is not tagged yet: the workflow points the Action at the
+    # candidate commit and at the candidate's verifier, which the runner
+    # takes from this repository's own release.
+    printf '%s' "$workflow" >.github/workflows/verify-receipt.yml
     git add -A
     git -c user.name="$(id -un)" -c user.email="$(id -un)@example.invalid" commit -qm "gate: node-deps for $version at ${commit:0:12}"
     git push -q --force origin main
+    gh release delete "$candidate_release" --repo "$pr_repo" --yes --cleanup-tag >/dev/null 2>&1 || :
+    gh release create "$candidate_release" --repo "$pr_repo" --target main --prerelease \
+      --title "Axocoatl $version candidate at ${commit:0:12}" \
+      --notes "The verifier the gate's verify-receipt workflow runs. Not a release of Axocoatl." "$linux_archive"
   ) >"$GATE_ATTACH/logs/pr-repo-reset.log" 2>&1 \
     || { gate_record "reset $pr_repo to the node-deps fixture" fail '' '' '' "$(tail -n 2 "$GATE_ATTACH/logs/pr-repo-reset.log" | tr '\n' ' ')"; return; }
-  gate_record "reset $pr_repo to the node-deps fixture" pass '' '' '' 'the docs strict verify-receipt workflow (require-receipt true), pinned to the candidate commit'
+  gate_record "reset $pr_repo to the node-deps fixture" pass '' '' '' "the docs strict verify-receipt workflow (require-receipt true), pinned to the candidate commit, with the candidate's verifier ${linux_archive##*/} (SHA-256 $linux_sha)"
   # Keep commits only the paths the run's Agents changed (keep_pr.rs), so
   # the record, receipt and report the gate asks for stay out of the pull
   # request; its answers are checked like every fixture run's.
@@ -772,16 +805,18 @@ keep_pr() {
   sleep 15
   gate_step "the verify-receipt workflow's checks pass on the pull request" -- gh pr checks "$url" --watch --interval 15
   # A pass alone could be a skipped job or a pull request without a receipt:
-  # the Action's own log must say it verified this run's receipt.
+  # the Action's own log must say it verified this run's receipt, and that
+  # it did so with the candidate's verifier, not a downloaded release.
   head=$(gh pr view "$url" --json headRefOid --jq .headRefOid 2>/dev/null)
   action_run=$(gh run list --repo "$pr_repo" --workflow verify-receipt.yml --commit "$head" --json databaseId --jq '.[0].databaseId' 2>/dev/null)
   if [ -n "$action_run" ] && gh run view "$action_run" --repo "$pr_repo" --log >"$GATE_ATTACH/logs/verify-receipt-action.log" 2>&1 \
-    && [ -n "$run" ] && grep -qF "Verified the receipt of run $run " "$GATE_ATTACH/logs/verify-receipt-action.log"; then
+    && [ -n "$run" ] && grep -qF "Verified the receipt of run $run " "$GATE_ATTACH/logs/verify-receipt-action.log" \
+    && grep -qF "(axocoatl $version), not a downloaded release." "$GATE_ATTACH/logs/verify-receipt-action.log"; then
     gate_record "the verify-receipt Action verified the pull request's receipt" pass '' '' '' \
-      "$(grep -oF "Verified the receipt of run $run " "$GATE_ATTACH/logs/verify-receipt-action.log" | head -n 1)(Actions run $action_run)"
+      "$(grep -oF "Verified the receipt of run $run " "$GATE_ATTACH/logs/verify-receipt-action.log" | head -n 1)with the candidate's verifier, axocoatl $version (Actions run $action_run)"
   else
     gate_record "the verify-receipt Action verified the pull request's receipt" fail '' '' '' \
-      "the log of the Action's run ${action_run:-(none found for $head)} does not say it verified the receipt of ${run:-this run}"
+      "the log of the Action's run ${action_run:-(none found for $head)} does not say it verified the receipt of ${run:-this run} with the candidate's verifier (axocoatl $version)"
   fi
 }
 

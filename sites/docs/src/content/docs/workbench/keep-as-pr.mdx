@@ -86,18 +86,41 @@ With `--keep pr`, **Open a PR**, or `"open_pr": true`:
 - it opens the pull request with `gh pr create --head <branch> --base <default branch>`,
   with the title and a body file.
 
-The body holds the run's verdict; a **Receipt** section with the key that signed the
-run's receipt, its verdict, checks, review, writer and the files it covers, and how to
-verify it (or why the run has none); a table of check results, the review verdict and
-rounds, a table of adjudications, the findings, everything not covered, the warnings,
-and the run id with the command to verify its
-[record bundle](/reference/run/#record-bundle). The body ends with the receipt itself, the
-DSSE envelope as base64 inside an `<!-- axocoatl-receipt:v1 … -->` comment, which GitHub
-does not display. The body is cut to fit a pull request description; the cut never
-reaches the receipt block. A receipt block longer than 40,000 characters (the receipt
-lists every file the run changed, so a run that changes many files can pass it) is left
-out, and the body says so. Verify that receipt from the file `--receipt` wrote or from
-the run's record bundle; the [verify-receipt Action](/workbench/receipts/#checking-pull-requests-in-github-actions)
+This layout starts with the first release after 1.5.3. Axocoatl 1.5.3 and earlier
+write the same run report without the summary above it and without the collapsed block;
+the receipt block is last in both. The body opens with what a reviewer needs first, in
+this order:
+
+1. one verdict line: the run's verdict, how many required checks passed, and what the
+   reviewer decided, such as "**Axocoatl run: passed.** Required checks: 1 of 1 passed.
+   Review: approved by `openrouter:openai/gpt-oss-120b`.";
+2. the task, as the run was given it;
+3. the changed files: the paths Keep committed, a removed one marked;
+4. each required check with its result, its test counts and its command;
+5. the model that reviewed, its decision and its rounds, with the writer the receipt
+   names. A reviewer that runs the writer's model is flagged here;
+6. the receipt in one line: the key that signed it and how many files it covers (or why
+   the run has none).
+
+Up to 50 files and 20 checks are listed there; past that, the body says how many more
+there are. The full run report follows in a collapsed **Full run report** block: the run
+and Session ids and the loadout; a **Receipt** section with the key that signed, the
+verdict, checks, review, writer and files the receipt covers, and how to verify it; the
+command to verify the run's [record bundle](/reference/run/#record-bundle); the full
+table of check results, the review rounds, a table of adjudications, the findings,
+everything not covered, the warnings and the usage. When the report holds findings,
+entries not covered or warnings, a line above the block counts them. The record stays
+on the computer that ran the run, and the body says so; it links to nothing that only
+that computer serves.
+
+The body ends with the receipt itself, the DSSE envelope as base64 inside an
+`<!-- axocoatl-receipt:v1 … -->` comment, which GitHub does not display. The body is cut
+to fit a pull request description: whole lines are taken from the end of the full
+report first, and the cut never reaches the receipt block. A receipt block longer than
+40,000 characters (the receipt lists every file the run changed, so a run that changes
+many files can pass it) is left out, and the body says so in its receipt line. Verify
+that receipt from the file `--receipt` wrote or from the run's record bundle; the
+[verify-receipt Action](/workbench/receipts/#checking-pull-requests-in-github-actions)
 finds none in the description, which fails it unless `require-receipt` is `false`.
 `axocoatl receipt verify` reads a saved description directly:
 

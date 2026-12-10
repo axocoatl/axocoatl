@@ -20,8 +20,15 @@
 //! commits only what it covers: each path it is about to commit must have
 //! the content the receipt gives it (or, for a removed path, be absent). The
 //! commit carries the trailers `Axocoatl-Run` and `Axocoatl-Receipt`, and the
-//! pull request body a Receipt section and the receipt itself in an
+//! pull request body ends with the receipt itself in an
 //! `<!-- axocoatl-receipt:v1 … -->` block that the body's cut never cuts.
+//!
+//! The pull request body opens with what a reader needs at a glance: one
+//! verdict line, the task, the changed files, each required check with its
+//! result, and which model reviewed. The full run report follows in a
+//! collapsed `<details>` block. The body names nothing a reader on GitHub
+//! cannot open: the record and an oversized receipt are on the computer
+//! that ran the run, and the body says so.
 //!
 //! Owner: workstream `keep`.
 
@@ -32,7 +39,7 @@ use axocoatl_core::SecureDir;
 use axocoatl_session::receipt::{self as receipt_v1, OpenedReceipt};
 use axocoatl_session::run_outcome::{
     AdjudicationDecision, CheckState, FindingSource, KeepResult, ReproClassification,
-    ReviewVerdictKind, RunOutcome, RunVerdict, Severity, RUN_OUTCOME_SCHEMA,
+    ReviewVerdictKind, RunOutcome, RunVerdict, Severity, RUN_OUTCOME_SCHEMA, SAME_MODEL_REVIEWER,
 };
 use axocoatl_session::run_record::{RunEvent, RunManifest, RunRecordError, RunRecordStore};
 use serde::{Deserialize, Serialize};
@@ -66,6 +73,14 @@ pub const RUN_TRAILER: &str = "Axocoatl-Run";
 /// The commit trailer that names the receipt's statement digest.
 pub const RECEIPT_TRAILER: &str = "Axocoatl-Receipt";
 const MAX_TABLE_ROWS: usize = 100;
+/// How many changed files, required checks and reasons the top of a pull
+/// request body lists before it points at the rest.
+const MAX_SUMMARY_PATHS: usize = 50;
+const MAX_SUMMARY_CHECKS: usize = 20;
+const MAX_SUMMARY_REASONS: usize = 10;
+/// The collapsed block of a pull request body that holds the full run report.
+const REPORT_OPEN: &str = "\n<details>\n<summary>Full run report</summary>\n";
+const REPORT_CLOSE: &str = "\n</details>\n";
 
 /// `POST /api/sessions/{id}/keep-pr`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,20 +506,46 @@ fn table_rows<T>(
     }
 }
 
-/// The Receipt section of a pull request body: what the receipt covers and
+/// Why a run without a signed receipt has none, as one line.
+fn no_receipt_line(outcome: &RunOutcome) -> String {
+    let why = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.code == receipt_v1::RECEIPT_UNAVAILABLE)
+        .map(|warning| format!(" ({})", md(&warning.message, 300)))
+        .unwrap_or_default();
+    format!("This run has no signed receipt{why}, so this pull request carries none.\n")
+}
+
+/// The run's writers as its receipt names them: an external program with
+/// its pinned version, then the model.
+fn receipt_writers(receipt: &OpenedReceipt) -> Vec<String> {
+    receipt
+        .statement
+        .predicate
+        .agents
+        .iter()
+        .filter(|agent| agent.role == "writer")
+        .map(|agent| {
+            let program = match &agent.program_version {
+                Some(version) => format!("{} {version} ", md(&agent.runtime, 40)),
+                None if agent.runtime == "native" => String::new(),
+                None => format!("{} ", md(&agent.runtime, 40)),
+            };
+            format!(
+                "{program}{}",
+                code(&format!("{}:{}", agent.provider, agent.model))
+            )
+        })
+        .collect()
+}
+
+/// The Receipt section of the full run report: what the receipt covers and
 /// how to verify it, or why there is none.
 fn receipt_section(outcome: &RunOutcome, receipt: Option<&OpenedReceipt>) -> String {
-    let mut section = String::from("\n### Receipt\n\n");
+    let mut section = String::from("\n#### Receipt\n\n");
     let Some(receipt) = receipt else {
-        let why = outcome
-            .warnings
-            .iter()
-            .find(|warning| warning.code == receipt_v1::RECEIPT_UNAVAILABLE)
-            .map(|warning| format!(" ({})", md(&warning.message, 300)))
-            .unwrap_or_default();
-        section.push_str(&format!(
-            "This run has no signed receipt{why}, so this pull request carries none.\n"
-        ));
+        section.push_str(&no_receipt_line(outcome));
         return section;
     };
     let statement = &receipt.statement;
@@ -533,22 +574,7 @@ fn receipt_section(outcome: &RunOutcome, receipt: Option<&OpenedReceipt>) -> Str
         ),
         None => "none required".into(),
     };
-    let writers: Vec<String> = predicate
-        .agents
-        .iter()
-        .filter(|agent| agent.role == "writer")
-        .map(|agent| {
-            let program = match &agent.program_version {
-                Some(version) => format!("{} {version} ", md(&agent.runtime, 40)),
-                None if agent.runtime == "native" => String::new(),
-                None => format!("{} ", md(&agent.runtime, 40)),
-            };
-            format!(
-                "{program}{}",
-                code(&format!("{}:{}", agent.provider, agent.model))
-            )
-        })
-        .collect();
+    let writers = receipt_writers(receipt);
     let source = match predicate.files.source.as_str() {
         receipt_v1::source::JUDGED_CAPTURE => "as the required checks judged them",
         receipt_v1::source::AFTER_CAPTURE => "as the last writer left them",
@@ -585,30 +611,271 @@ fn receipt_section(outcome: &RunOutcome, receipt: Option<&OpenedReceipt>) -> Str
     section
 }
 
-/// The pull request body for a run's Outcome: verdict, the Receipt section,
-/// check results, review verdict and rounds, adjudications, findings,
-/// not-covered list, warnings, usage, the record id with how to verify the
-/// record bundle, and at the end the receipt block, which the cut to
-/// [`MAX_BODY_CHARS`] never cuts.
-pub fn pr_body(
+/// `count` things, named in the singular or the plural.
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// `text` within `max_chars` characters, cut after a whole line, with a
+/// code fence the cut left open closed; `None` when it already fits.
+fn cut_lines(text: &str, max_chars: usize) -> Option<String> {
+    let end = text.char_indices().nth(max_chars).map(|(index, _)| index)?;
+    let mut kept = match text[..end].rfind('\n') {
+        Some(line_end) => text[..=line_end].to_string(),
+        None => String::new(),
+    };
+    let fences = kept
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    if fences % 2 == 1 {
+        kept.push_str("```\n");
+    }
+    Some(kept)
+}
+
+/// The first line of a pull request body: the verdict, how many required
+/// checks passed, and what the reviewer decided.
+fn verdict_line(outcome: &RunOutcome) -> String {
+    let checks = if outcome.checks.is_empty() {
+        "none".to_string()
+    } else {
+        let passed = outcome
+            .checks
+            .iter()
+            .filter(|check| check.state == CheckState::Passed)
+            .count();
+        format!("{passed} of {} passed", outcome.checks.len())
+    };
+    let review = match &outcome.review {
+        None => "none required".to_string(),
+        Some(review) => format!(
+            "{} by {}",
+            if review.passed {
+                "approved"
+            } else {
+                "not approved"
+            },
+            code(&format!(
+                "{}:{}",
+                review.reviewer.provider, review.reviewer.model
+            ))
+        ),
+    };
+    format!(
+        "**Axocoatl run: {}.** Required checks: {checks}. Review: {review}.\n",
+        verdict_words(outcome.verdict)
+    )
+}
+
+/// The top of a pull request body, what a reader sees without opening
+/// anything: the verdict line, why a run that did not pass did not, the
+/// task, the files the pull request changes (`paths`), each required check
+/// with its result, who reviewed and who wrote, what else the full report
+/// holds, and the receipt in a line. `receipt_in_body` says whether the
+/// receipt block fits the description.
+fn body_summary(
     outcome: &RunOutcome,
     receipt: Option<&OpenedReceipt>,
-) -> Result<String, KeepPrError> {
-    if outcome.schema != RUN_OUTCOME_SCHEMA {
-        return Err(refused(format!(
-            "the run's Outcome has schema {:?}, not {RUN_OUTCOME_SCHEMA}",
-            bounded(&outcome.schema, 60)
-        )));
+    receipt_in_body: bool,
+    paths: &[String],
+) -> String {
+    let mut body = verdict_line(outcome);
+    if !outcome.attention.is_empty() || outcome.error.is_some() {
+        body.push('\n');
+        for reason in outcome.attention.iter().take(MAX_SUMMARY_REASONS) {
+            body.push_str(&format!("- Needs attention: {}\n", md(reason, 300)));
+        }
+        if outcome.attention.len() > MAX_SUMMARY_REASONS {
+            body.push_str(&format!(
+                "- …and {} more reasons in the full report.\n",
+                outcome.attention.len() - MAX_SUMMARY_REASONS
+            ));
+        }
+        if let Some(error) = &outcome.error {
+            body.push_str(&format!("- Error: {}\n", md(error, 300)));
+        }
     }
+
+    body.push_str("\n### Task\n\n");
+    let lines: Vec<&str> = outcome
+        .task
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        body.push_str("> —\n");
+    }
+    for line in lines.iter().take(12) {
+        body.push_str(&format!("> {}\n", md(line, 300)));
+    }
+    if lines.len() > 12 {
+        body.push_str("> …\n");
+    }
+
+    body.push_str("\n### Changed files\n\n");
+    if paths.is_empty() {
+        body.push_str("None listed: see this pull request's Files changed tab.\n");
+    }
+    let removed = receipt.map(|receipt| &receipt.statement.predicate.files.removed);
+    for path in paths.iter().take(MAX_SUMMARY_PATHS) {
+        let gone = removed.is_some_and(|removed| removed.contains(path));
+        body.push_str(&format!(
+            "- {}{}\n",
+            code(path),
+            if gone { " (removed)" } else { "" }
+        ));
+    }
+    if paths.len() > MAX_SUMMARY_PATHS {
+        body.push_str(&format!(
+            "- …and {} more: the Files changed tab lists every one.\n",
+            paths.len() - MAX_SUMMARY_PATHS
+        ));
+    }
+
+    body.push_str("\n### Checks\n\n");
+    if outcome.checks.is_empty() {
+        body.push_str("This run had no required checks.\n");
+    } else {
+        body.push_str("| Check | Result | Tests | Command |\n|---|---|---|---|\n");
+        for check in outcome.checks.iter().take(MAX_SUMMARY_CHECKS) {
+            let tests = match (&check.report, &check.reason) {
+                (Some(report), _) => format!(
+                    "{} passed, {} failed, {} skipped, {} errors",
+                    report.passed, report.failed, report.skipped, report.errors
+                ),
+                (None, Some(reason)) => md(reason, 160),
+                (None, None) => "—".into(),
+            };
+            body.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                md(&check.name, 80),
+                check_words(check.state),
+                tests,
+                md(&check.argv.join(" "), 160)
+            ));
+        }
+        if outcome.checks.len() > MAX_SUMMARY_CHECKS {
+            body.push_str(&format!(
+                "\n…and {} more checks in the full report.\n",
+                outcome.checks.len() - MAX_SUMMARY_CHECKS
+            ));
+        }
+    }
+
+    body.push_str("\n### Review\n\n");
+    match &outcome.review {
+        None => body.push_str("This run had no required review.\n"),
+        Some(review) => {
+            let runtime = if review.reviewer.runtime == "native" {
+                String::new()
+            } else {
+                format!(" ({})", md(&review.reviewer.runtime, 40))
+            };
+            body.push_str(&format!(
+                "- Reviewer: {}{runtime}, **{}**, {} of {} rounds\n",
+                code(&format!(
+                    "{}:{}",
+                    review.reviewer.provider, review.reviewer.model
+                )),
+                if review.passed {
+                    "approved"
+                } else {
+                    "not approved"
+                },
+                review.rounds.len(),
+                review.max_rounds
+            ));
+        }
+    }
+    // The Outcome names no writer; the receipt does.
+    let writers = receipt.map(receipt_writers).unwrap_or_default();
+    if !writers.is_empty() {
+        body.push_str(&format!("- Writer: {}\n", writers.join(", ")));
+    }
+    // A reviewer that runs the writer's model is not a second opinion: the
+    // run warns, and the top of the body repeats it.
+    if let Some(warning) = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.code == SAME_MODEL_REVIEWER)
+    {
+        body.push_str(&format!("- Warning: {}\n", md(&warning.message, 400)));
+    }
+
+    let mut also = Vec::new();
+    if !outcome.findings.is_empty() {
+        also.push(counted(outcome.findings.len(), "finding", "findings"));
+    }
+    if !outcome.not_covered.is_empty() {
+        also.push(counted(
+            outcome.not_covered.len(),
+            "entry not covered",
+            "entries not covered",
+        ));
+    }
+    if !outcome.warnings.is_empty() {
+        also.push(counted(outcome.warnings.len(), "warning", "warnings"));
+    }
+    if !also.is_empty() {
+        body.push_str(&format!(
+            "\nThe full report below also lists {}.\n",
+            also.join(", ")
+        ));
+    }
+
+    body.push_str("\n### Receipt\n\n");
+    match receipt {
+        None => body.push_str(&no_receipt_line(outcome)),
+        Some(receipt) => {
+            let predicate = &receipt.statement.predicate;
+            let key = code(&receipt_v1::short_key_id(&predicate.signer.key_id));
+            if receipt_in_body {
+                let removed = predicate.files.removed.len();
+                body.push_str(&format!(
+                    "Signed by key {key}, covering {}{}{}. A receipt shows which key signed \
+                     these facts; it does not show that the change is correct. The full report \
+                     says how to verify it.\n",
+                    counted(receipt.statement.subject.len(), "file", "files"),
+                    if removed == 0 {
+                        String::new()
+                    } else {
+                        format!(" and {}", counted(removed, "removed path", "removed paths"))
+                    },
+                    if predicate.files.complete {
+                        ""
+                    } else {
+                        ", but not every path the run changed"
+                    },
+                ));
+            } else {
+                body.push_str(&format!(
+                    "Signed by key {key}, but the receipt is larger than a pull request \
+                     description holds, so it is not in this one. The full report says where \
+                     it is.\n"
+                ));
+            }
+        }
+    }
+    body
+}
+
+/// The full run report of a pull request body, shown collapsed: the run's
+/// identity, the Receipt section, the record and how to verify its bundle,
+/// check results, review verdict and rounds, adjudications, findings, the
+/// not-covered list, warnings and usage. It points at nothing a reader on
+/// GitHub cannot open: the record and an oversized receipt are on the
+/// computer that ran the run.
+fn body_report(
+    outcome: &RunOutcome,
+    receipt: Option<&OpenedReceipt>,
+    receipt_in_body: bool,
+) -> String {
     let mut body = String::new();
     let run = code(&outcome.run_id);
+    body.push_str("\n#### Run\n\n");
     body.push_str(&format!(
-        "## Axocoatl run {}: {}\n\n",
-        run,
-        verdict_words(outcome.verdict)
-    ));
-    body.push_str(&format!(
-        "- Verdict: **{}** (exit code {})\n- Loadout: {} ({}) {}\n- Session: {}\n- Record id: {}\n",
+        "- Verdict: **{}** (exit code {})\n- Loadout: {} ({}) {}\n- Session: {}\n- Run: {}\n",
         verdict_words(outcome.verdict),
         outcome.exit_code,
         code(&format!(
@@ -635,44 +902,23 @@ pub fn pr_body(
     }
 
     body.push_str(&receipt_section(outcome, receipt));
-    let block = receipt
-        .map(|receipt| receipt_v1::pr_block(&receipt.envelope))
-        .filter(|block| block.chars().count() <= MAX_RECEIPT_BLOCK_CHARS);
-    if receipt.is_some() && block.is_none() {
-        body.push_str(&format!(
+    if receipt.is_some() && !receipt_in_body {
+        body.push_str(
             "\nThe receipt is larger than a pull request description holds, so it is not \
-             here: verify it from the run's record bundle (`axocoatl run … --receipt FILE` \
-             writes it; the daemon serves it at `GET /api/runs/{}/receipt`).\n",
-            outcome.run_id.replace('`', "'")
-        ));
+             here. It is on the computer that ran this run: `axocoatl run … --receipt FILE` \
+             writes it, and `axocoatl receipt verify FILE` checks it.\n",
+        );
     }
 
-    body.push_str("\n### Record\n\n");
+    body.push_str("\n#### Record\n\n");
     body.push_str(&format!(
-        "Everything this run did is in its record, {run}. Export the record bundle \
-         (`axocoatl run … --record FILE` writes it; the daemon serves it at \
-         `GET /api/runs/{}/record`) and verify it:\n\n```sh\naxocoatl record verify {}.axorecord.jsonl\n```\n",
-        outcome.run_id.replace('`', "'"),
+        "Everything this run did is in its record, {run}, on the computer that ran it. \
+         There, `axocoatl run … --record FILE` writes the record bundle, and this verifies \
+         it:\n\n```sh\naxocoatl record verify {}.axorecord.jsonl\n```\n",
         outcome.run_id.replace('`', "'"),
     ));
 
-    body.push_str("\n### Task\n\n");
-    let lines: Vec<&str> = outcome
-        .task
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        body.push_str("> —\n");
-    }
-    for line in lines.iter().take(12) {
-        body.push_str(&format!("> {}\n", md(line, 300)));
-    }
-    if lines.len() > 12 {
-        body.push_str("> …\n");
-    }
-
-    body.push_str("\n### Checks\n\n");
+    body.push_str("\n#### Checks\n\n");
     if outcome.checks.is_empty() {
         body.push_str("This run had no required checks.\n");
     } else {
@@ -709,7 +955,7 @@ pub fn pr_body(
         );
     }
 
-    body.push_str("\n### Review\n\n");
+    body.push_str("\n#### Review\n\n");
     match &outcome.review {
         None => body.push_str("This run had no required review.\n"),
         Some(review) => {
@@ -766,7 +1012,7 @@ pub fn pr_body(
         }
     }
 
-    body.push_str("\n### Adjudications\n\n");
+    body.push_str("\n#### Adjudications\n\n");
     if outcome.adjudications.is_empty() {
         body.push_str(
             "No review finding was sent back to the writer, so there was nothing to adjudicate.\n",
@@ -790,7 +1036,7 @@ pub fn pr_body(
         );
     }
 
-    body.push_str("\n### Findings\n\n");
+    body.push_str("\n#### Findings\n\n");
     if outcome.findings.is_empty() {
         body.push_str("No findings.\n");
     } else {
@@ -825,7 +1071,7 @@ pub fn pr_body(
         );
     }
 
-    body.push_str("\n### Not covered\n\n");
+    body.push_str("\n#### Not covered\n\n");
     if outcome.not_covered.is_empty() {
         body.push_str(
             "Nothing: every area, helper, slot and check of the run reported a result.\n",
@@ -849,7 +1095,7 @@ pub fn pr_body(
         }
     }
 
-    body.push_str("\n### Warnings\n\n");
+    body.push_str("\n#### Warnings\n\n");
     if outcome.warnings.is_empty() {
         body.push_str("None.\n");
     } else {
@@ -862,7 +1108,7 @@ pub fn pr_body(
         }
     }
 
-    body.push_str("\n### Usage\n\n");
+    body.push_str("\n#### Usage\n\n");
     let usage = &outcome.usage;
     body.push_str(&format!(
         "{} input and {} output tokens, {}{}. Provider retries: {}.\n",
@@ -885,21 +1131,55 @@ pub fn pr_body(
         network.route_requests
     ));
     body.push_str("\n---\nKept with Axocoatl Keep as PR. Findings, reasons and the task are quoted from the run.\n");
+    body
+}
 
-    // The receipt block is never cut: the rest of the body makes room.
+/// The pull request body for a run's Outcome. It opens with what a reader
+/// needs at a glance ([`body_summary`]): one verdict line, the task, the
+/// files the pull request changes (`paths`, the paths Keep committed), each
+/// required check with its result, and which model reviewed. The full run
+/// report ([`body_report`]) follows in a collapsed `<details>` block, and
+/// the receipt block comes last. When the body is longer than
+/// [`MAX_BODY_CHARS`] the report is cut, after a whole line; the cut never
+/// reaches the receipt block and never leaves the `<details>` block open.
+pub fn pr_body(
+    outcome: &RunOutcome,
+    receipt: Option<&OpenedReceipt>,
+    paths: &[String],
+) -> Result<String, KeepPrError> {
+    if outcome.schema != RUN_OUTCOME_SCHEMA {
+        return Err(refused(format!(
+            "the run's Outcome has schema {:?}, not {RUN_OUTCOME_SCHEMA}",
+            bounded(&outcome.schema, 60)
+        )));
+    }
+    let block = receipt
+        .map(|receipt| receipt_v1::pr_block(&receipt.envelope))
+        .filter(|block| block.chars().count() <= MAX_RECEIPT_BLOCK_CHARS);
+    let summary = body_summary(outcome, receipt, block.is_some(), paths);
+    let report = body_report(outcome, receipt, block.is_some());
+
+    // The receipt block is never cut: the rest of the body makes room, the
+    // report first.
+    let notice = format!(
+        "\n…cut to fit a pull request body; the run record {} has everything.\n",
+        code(&outcome.run_id)
+    );
     let room =
         MAX_BODY_CHARS.saturating_sub(block.as_ref().map_or(0, |block| block.chars().count() + 2));
-    if body.chars().count() > room {
-        let cut = body
-            .char_indices()
-            .nth(room)
-            .map(|(index, _)| index)
-            .unwrap_or(body.len());
-        body.truncate(cut);
-        body.push_str(&format!(
-            "\n\n…cut to fit a pull request body; the run record {run} has everything.\n"
-        ));
-    }
+    let frame = REPORT_OPEN.chars().count() + REPORT_CLOSE.chars().count() + notice.chars().count();
+    let mut body = cut_lines(&summary, room.saturating_sub(frame)).unwrap_or(summary);
+    let report_room = room.saturating_sub(body.chars().count() + frame);
+    let report = match cut_lines(&report, report_room) {
+        Some(mut cut) => {
+            cut.push_str(&notice);
+            cut
+        }
+        None => report,
+    };
+    body.push_str(REPORT_OPEN);
+    body.push_str(&report);
+    body.push_str(REPORT_CLOSE);
     if let Some(block) = block {
         body.push('\n');
         body.push_str(&block);
@@ -2203,8 +2483,8 @@ pub async fn keep(job: KeepJob<'_>) -> Result<KeepPrResponse, KeepPrError> {
     response.pushed_to = Some(format!("{}/{branch}", remote.name));
     response.base = Some(remote.default_branch.clone());
 
-    let body =
-        pr_body(job.outcome, job.receipt).map_err(|error| after_branch(message_of(error)))?;
+    let body = pr_body(job.outcome, job.receipt, &response.paths)
+        .map_err(|error| after_branch(message_of(error)))?;
     let body_file = protected
         .write("pull-request-body.md", body.as_bytes())
         .map_err(after_branch)?;

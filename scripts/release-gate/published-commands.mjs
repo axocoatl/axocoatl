@@ -10,6 +10,9 @@
 //   first <file> <prefix>           the first such command starting with prefix
 //   has <file> <command>...         exit 0 when every command is shown exactly
 //   yaml-block <file.md|.mdx> <text>  the first ```yaml block containing text
+//   candidate-workflow <file.md|.mdx> <text> <commit> <release> <archive> <sha256>
+//                                   that block as the gate runs it on a release
+//                                   candidate (see candidateWorkflow)
 //
 // A command is one logical line: backslash continuations are joined and a
 // trailing `# comment` outside quotes is dropped. In HTML, only <pre> blocks
@@ -166,6 +169,55 @@ export function yamlBlock(file, contains, source = readFileSync(file, 'utf8')) {
   return block.text;
 }
 
+const VERIFY_RECEIPT_STEP = /^([ \t]*)- uses: axocoatl\/axocoatl\/actions\/verify-receipt@[^\s#]+[ \t]*$/;
+
+/**
+ * A docs verify-receipt workflow as the gate runs it on a release candidate.
+ * Pinned to a release tag, the action installs that release; at a candidate
+ * commit its default `version` names a release that is not published, so
+ * there is nothing to download. The gate therefore pins the action to the
+ * candidate commit and gives it the candidate's own verifier through the
+ * `binary` input: the candidate's Linux x86_64 archive, which the gate
+ * attached to the release `release` of the throwaway repository. The runner
+ * downloads it, checks it against `sha256` (the digest the gate read from the
+ * archive it holds) and extracts `axocoatl` outside the checkout.
+ */
+export function candidateWorkflow(workflow, { commit, release, archive, sha256 }) {
+  if (!/^[0-9a-f]{40}$/.test(commit ?? '')) throw new Error('the candidate commit must be a full lowercase SHA');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(release ?? '')) throw new Error('the release holding the archive must be a plain tag name');
+  if (!/^axocoatl-v[0-9][0-9A-Za-z.+-]*-x86_64-unknown-linux-gnu\.tar\.gz$/.test(archive ?? '')) {
+    throw new Error('the archive must be the candidate\'s axocoatl-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz');
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha256 ?? '')) throw new Error('the archive\'s SHA-256 must be 64 lowercase hex characters');
+  if (!/^\s*runs-on:\s*ubuntu-24\.04\s*$/m.test(workflow)) throw new Error('the workflow does not run on ubuntu-24.04 (x86_64), which the candidate archive is for');
+  const lines = workflow.replace(/\r\n/g, '\n').split('\n');
+  const steps = lines.flatMap((line, index) => (VERIFY_RECEIPT_STEP.test(line) ? [index] : []));
+  if (steps.length !== 1) throw new Error(`the workflow uses the verify-receipt Action ${steps.length} times, not once`);
+  const [at] = steps;
+  const indent = VERIFY_RECEIPT_STEP.exec(lines[at])[1];
+  const inner = `${indent}  `;
+  const own = [];
+  for (let index = at + 1; index < lines.length && (lines[index].trim() === '' || lines[index].startsWith(inner)); index += 1) own.push(lines[index]);
+  if (own.some((line) => /^\s*(binary|version|sha256):/.test(line))) throw new Error('the workflow already chooses the verifier (binary, version or sha256)');
+  const withAt = own.findIndex((line) => line === `${inner}with:`);
+  const fetch = [
+    `${indent}- name: Fetch the candidate's verifier`,
+    `${inner}env:`,
+    `${inner}  GH_TOKEN: \${{ github.token }}`,
+    `${inner}run: |`,
+    `${inner}  mkdir -p "$RUNNER_TEMP/axocoatl-candidate"`,
+    `${inner}  cd "$RUNNER_TEMP/axocoatl-candidate"`,
+    `${inner}  gh release download ${release} --repo "$GITHUB_REPOSITORY" --pattern ${archive}`,
+    `${inner}  printf '%s  %s\\n' ${sha256} ${archive} | sha256sum --check --strict`,
+    `${inner}  tar -xzf ${archive} axocoatl`,
+  ];
+  const binary = `${inner}  binary: \${{ runner.temp }}/axocoatl-candidate/axocoatl`;
+  const step = [`${indent}- uses: axocoatl/axocoatl/actions/verify-receipt@${commit}`];
+  if (withAt === -1) step.push(`${inner}with:`, binary, ...own);
+  else step.push(...own.slice(0, withAt + 1), binary, ...own.slice(withAt + 1));
+  return [...lines.slice(0, at), ...fetch, ...step, ...lines.slice(at + 1 + own.length)].join('\n');
+}
+
 function main([command, file, ...rest]) {
   const [extra] = rest;
   switch (command) {
@@ -201,8 +253,11 @@ function main([command, file, ...rest]) {
     case 'yaml-block':
       process.stdout.write(yamlBlock(file, extra));
       return 0;
+    case 'candidate-workflow':
+      process.stdout.write(candidateWorkflow(yamlBlock(file, extra), { commit: rest[1], release: rest[2], archive: rest[3], sha256: rest[4] }));
+      return 0;
     default:
-      console.error('usage: published-commands.mjs readme-run|install|install-page|output-path|commands|first|has|yaml-block FILE [ARG...]');
+      console.error('usage: published-commands.mjs readme-run|install|install-page|output-path|commands|first|has|yaml-block|candidate-workflow FILE [ARG...]');
       return 2;
   }
 }

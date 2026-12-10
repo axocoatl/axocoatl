@@ -778,7 +778,9 @@ browser.
 ```bash
 # In the gate account, in a checkout of the release candidate's commit.
 # ~/candidate holds axocoatl-vX.Y.Z-aarch64-apple-darwin.tar.gz and its .sha256
-# (from CI or release-artifact.sh); ~/candidate/site is the staged marketing site.
+# (from CI or release-artifact.sh) and, for the --keep pr step, the candidate's
+# axocoatl-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz and its .sha256;
+# ~/candidate/site is the staged marketing site.
 # Add --keep-models to keep Ollama's downloaded models.
 GATE_ACCOUNT="$(id -un)" scripts/release-gate/reset-mac-account.sh --dedicated-machine
 GATE_ACCOUNT="$(id -un)" scripts/release-gate/newuser-mac.sh --release-dir ~/candidate \
@@ -940,9 +942,30 @@ account; any account of the gate Mac with Node 22 will do.
   its default, `true`), pinned to the candidate commit, and waits for the
   Action on the pull request. A passing check is not enough (a skipped job
   passes too): the Action's own log must say "Verified the receipt of run"
-  with the run the hero command just made. The Action installs the
-  Axocoatl release its `version` input names, so before the tag exists it
-  proves that the candidate's receipts verify with the published verifier.
+  with the run the hero command just made, and that it used the candidate's
+  verifier ("(axocoatl X.Y.Z), not a downloaded release.").
+
+  **A release candidate and the verify-receipt Action.** The Action installs
+  the release its `version` input names, and that input defaults to the
+  release the Action ships with: `scripts/check-workflow-contracts.rb` fails
+  when the default, or a docs or marketing page that names the tag to pin
+  the Action to, differs from the workspace version. At a candidate commit
+  that release is not published, so its archives cannot be downloaded and
+  the default cannot work until the release workflow has published them.
+  Before publication the candidate is therefore checked through the
+  Action's `binary` input. `--release-dir` must also hold the candidate's
+  `axocoatl-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256`: the
+  gate checks the archive against that file, attaches it to a prerelease
+  named `gate-candidate` in the throwaway repository, and pushes the docs'
+  workflow with two changes (`published-commands.mjs candidate-workflow`):
+  the Action is pinned to the candidate commit, and a step before it
+  downloads the archive, checks it against the SHA-256 the gate read, and
+  extracts `axocoatl` for the `binary` input. So the receipt is verified by
+  the verifier that will ship, on the runner the Action supports. What this
+  does not cover is the download itself: that the published archives
+  install through the default `version` can only be seen after
+  publication, by running the docs' workflow as written, pinned to the new
+  tag.
 - The workbench path asks eight questions, from the sign-in link to a
   commit: the link opens the workbench signed in; Open workspace refuses
   the home folder and accepts the repository; a New session (with 5173 in

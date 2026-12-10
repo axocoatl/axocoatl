@@ -17,6 +17,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recordings and provenance as history, and bind the new clickable chapters to
   the recorded task, checks, review and receipt evidence.
 
+### Changed
+- **The pull request Keep as PR opens leads with the result.** Its description opens
+  with one verdict line (the verdict, how many required checks passed, the reviewer's
+  decision and model), then the task, the changed files (a removed one marked), each
+  required check with its result, test counts and command, the model that reviewed with
+  the writer the receipt names, and the receipt in one line. A reviewer that runs the
+  writer's model is flagged there, and a line counts the findings, entries not covered
+  and warnings the report holds. The run report (run and loadout, receipt, record,
+  checks, review rounds, adjudications, findings, not covered, warnings, usage) moves
+  into a collapsed **Full run report** block. The description no longer points at the
+  daemon's `GET /api/runs/…` endpoints, which a reader on GitHub cannot open: it says
+  the record, and a receipt too large for a description, are on the computer that ran
+  the run. The receipt block is still last and its format is unchanged, so the
+  verify-receipt Action and `axocoatl receipt verify` read it as before. A description
+  that is too long loses whole lines from the end of the report; the collapsed block
+  stays closed and the receipt block whole.
+
+### Fixed
+- **The verify-receipt Action installs the release it ships with.** Its `version` input
+  defaulted to `v1.4.0`, whose verifier requires a loadout and so cannot read a
+  dashboard turn's receipt. The default is now `v1.5.3`; the docs' workflows, their
+  inputs table and the home page name `verify-receipt@v1.5.3`. A tag's copy of the
+  Action never changes, so this reaches pinned workflows with the first tag after
+  1.5.3: the copies at `v1.5.3` and earlier tags still default to `v1.4.0`, and the
+  docs now say that a workflow pinned to `v1.5.3` sets `version: v1.5.3` to install
+  the 1.5.3 verifier.
+  `scripts/check-workflow-contracts.rb` now fails when the default, a docs or
+  marketing page that names the tag to pin, or the inputs table differs from the
+  workspace version. The Action's test script takes its release from the Action's own
+  default and verifies a dashboard turn's receipt through the Action's steps.
+
+### Release process
+- **A release candidate is checked through the Action's `binary` input.** A default
+  that names the candidate's own tag has nothing to download until the release is
+  published, and the install step now says so and names `binary`. The new-user gate's
+  `--keep pr` step no longer relies on a published verifier: it takes the candidate's
+  Linux x86_64 archive from `--release-dir`, attaches it to a prerelease of the
+  throwaway repository, and pushes the docs' workflow pinned to the candidate commit
+  with a step that checks the archive's SHA-256 and passes `axocoatl` as `binary`; the
+  Action's log must name the candidate's version. The workflow it generates is covered
+  by tests. The step itself needs the gate Mac and a throwaway repository and has not
+  been run with this change, and that the published archives install through the
+  default can only be seen after publication.
+
 ## [1.5.3] - 2026-10-29
 
 ### Release process

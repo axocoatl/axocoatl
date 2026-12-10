@@ -116,6 +116,43 @@ statement() {
     }}'
 }
 
+# turn_statement KEY SUBJECTS REMOVED: a statement as a finished dashboard
+# turn has it: `native_turn` in place of `loadout`, the turn's id as the run
+# id, and no sandbox or network facts. Releases through 1.5.1 require a
+# loadout and cannot read it.
+turn_statement() {
+  jq -c -n --argjson subject "$2" --argjson removed "$3" \
+    --arg public_key "$(cat "$work/keys/$1.b64")" --arg key_id "$(cat "$work/keys/$1.id")" '{
+    _type: "https://in-toto.io/Statement/v1",
+    subject: $subject,
+    predicateType: "https://axocoatl.ai/receipt/v1",
+    predicate: {
+      run: {run_id: "turn-00000000-0000-4000-8000-000000000003",
+            session_id: "ses-00000000-0000-4000-8000-000000000002",
+            started_at_ms: 1790000000000, axocoatl_version: "1.5.3",
+            task_sha256: ("0" * 64)},
+      repository: {dirty_paths: []},
+      native_turn: {turn_id: "turn-00000000-0000-4000-8000-000000000003",
+                    turn_revision: 7, graph_revision: 3, state: "completed",
+                    evidence_sha256: ("2" * 64), configuration_revisions: [1],
+                    definition_snapshots: [],
+                    limitations: ["Historical sandbox settings are not retained by this receipt."]},
+      agents: [{id: "lead", role: "writer", runtime: "native", provider: "ollama",
+                model: "test-writer"}],
+      checks: [{name: "tests", state: "passed", exit_code: 0, timeout_ms: 180000,
+                argv: ["sh", "-c", "sh test.sh"]}],
+      review: {provider: "ollama", model: "test-reviewer", runtime: "native",
+               verdict: "approved", passed: true, rounds: 1, max_rounds: 3, findings: 0},
+      adjudications: [], verdict: "pass", exit_code: 0, attention: [],
+      not_covered: {count: 0, areas: []}, warnings: [],
+      usage: {input_tokens: 1, output_tokens: 1, cost_microunits: 0, cost_usd: 0,
+              complete: false, cost_known: false, cost_computed: false},
+      files: {source: "after_capture", links: ["readme-link"], removed: $removed,
+              complete: true, unattributed: []},
+      signer: {algorithm: "ed25519", public_key: $public_key, key_id: $key_id}
+    }}'
+}
+
 # sign KEY STATEMENT_FILE: a DSSE envelope of the statement, signed over
 # DSSE's pre-authentication encoding.
 sign() {
@@ -129,10 +166,15 @@ sign() {
       signatures: [{keyid: $keyid, sig: $sig}]}'
 }
 
-# body ENVELOPE_FILE: a pull request description carrying the receipt block,
-# with the CRLF line endings GitHub's editor saves.
+# body ENVELOPE_FILE: a pull request description as Keep as PR lays it out
+# (a verdict line and summary, the full report in a collapsed <details>
+# block, the receipt block last), with the CRLF line endings GitHub's editor
+# saves.
 body() {
-  printf '## Axocoatl run\r\n\r\nVerdict: pass\r\n\r\n<!-- axocoatl-receipt:v1\r\n'
+  printf '**Axocoatl run: passed.** Required checks: 1 of 1 passed. Review: approved by ollama:test-reviewer.\r\n\r\n'
+  printf '### Task\r\n\r\n> Fix the failing test\r\n\r\n### Changed files\r\n\r\n- new-name.txt\r\n\r\n'
+  printf '<details>\r\n<summary>Full run report</summary>\r\n\r\n#### Run\r\n\r\n- Verdict: **passed** (exit code 0)\r\n\r\n</details>\r\n\r\n'
+  printf '<!-- axocoatl-receipt:v1\r\n'
   b64 <"$1" | fold -w 76 | sed 's/$/\r/'
   printf -- '-->\r\n'
 }
@@ -460,6 +502,14 @@ else
   bad "valid: files listed with pagination" "no paginated listing" "$work/run/valid.gh"
 fi
 
+# A dashboard turn's receipt in the description is checked the same way.
+turn_statement trusted "$all_subjects" "$removed_paths" >"$work/turn.statement"
+sign trusted "$work/turn.statement" >"$work/turn.json"
+body "$work/turn.json" >"$work/turn.md"
+verify turn "$work/head" "$work/turn.md" "$base" "$head"
+expect turn passes valid "turn-00000000-0000-4000-8000-000000000003" "$trusted_id" \
+  "123 changed file(s), 0 not covered" "tests passed" "ollama:test-reviewer"
+
 printf 'A description without a receipt.\n' >"$work/none.md"
 verify none-required "$work/head" "$work/none.md" "$base" "$head"
 expect none-required fails missing "carries no Axocoatl receipt"
@@ -640,15 +690,25 @@ make_release() { # TAG TARGET REPORTED_VERSION
   tar -czf "$dir/$archive" -C "$stage" axocoatl LICENSE THIRD_PARTY_LICENSES.txt
   printf '%s  %s\n' "$(sha256_hex <"$dir/$archive")" "$archive" >"$dir/$archive.sha256"
 }
-make_release v1.4.0 x86_64-unknown-linux-gnu 1.4.0
-make_release v1.4.0 aarch64-unknown-linux-gnu 1.4.0
-make_release v1.4.1 x86_64-unknown-linux-gnu 1.3.1
-make_release v1.4.2 x86_64-unknown-linux-gnu 1.4.2
-printf '%s  %s\n' "$(printf 'other' | sha256_hex)" axocoatl-v1.4.2-x86_64-unknown-linux-gnu.tar.gz \
-  >"$releases/v1.4.2/axocoatl-v1.4.2-x86_64-unknown-linux-gnu.tar.gz.sha256"
-make_release v1.4.3 x86_64-unknown-linux-gnu 1.4.3
-printf 'extra line\n' >>"$releases/v1.4.3/axocoatl-v1.4.3-x86_64-unknown-linux-gnu.tar.gz.sha256"
-x64_sha=$(awk '{print $1}' "$releases/v1.4.0/axocoatl-v1.4.0-x86_64-unknown-linux-gnu.tar.gz.sha256")
+# The release the action installs when a workflow gives no `version`: its
+# own default, which scripts/check-workflow-contracts.rb keeps at the
+# workspace version's tag. The other tags are faults made up here.
+default_tag=$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0]).dig("inputs", "version", "default")' "$action_dir/action.yml")
+default_version=${default_tag#v}
+if [[ $default_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  ok "the action's default version is a release tag ($default_tag)"
+else
+  bad "the action's default version" "'$default_tag' is not a release tag"
+fi
+make_release "$default_tag" x86_64-unknown-linux-gnu "$default_version"
+make_release "$default_tag" aarch64-unknown-linux-gnu "$default_version"
+make_release v0.9.1 x86_64-unknown-linux-gnu 0.8.1
+make_release v0.9.2 x86_64-unknown-linux-gnu 0.9.2
+printf '%s  %s\n' "$(printf 'other' | sha256_hex)" axocoatl-v0.9.2-x86_64-unknown-linux-gnu.tar.gz \
+  >"$releases/v0.9.2/axocoatl-v0.9.2-x86_64-unknown-linux-gnu.tar.gz.sha256"
+make_release v0.9.3 x86_64-unknown-linux-gnu 0.9.3
+printf 'extra line\n' >>"$releases/v0.9.3/axocoatl-v0.9.3-x86_64-unknown-linux-gnu.tar.gz.sha256"
+x64_sha=$(awk '{print $1}' "$releases/$default_tag/axocoatl-$default_tag-x86_64-unknown-linux-gnu.tar.gz.sha256")
 
 # run_install NAME [VAR=VALUE...]
 run_install() {
@@ -659,7 +719,7 @@ run_install() {
   : >"$run.curl"
   local status=0
   env PATH="$fakebin:$PATH" GITHUB_OUTPUT="$run.output" RUNNER_TEMP="$run.tmp" \
-    RUNNER_OS=Linux RUNNER_ARCH=X64 AXOCOATL_VERSION=v1.4.0 AXOCOATL_SHA256= AXOCOATL_BINARY= \
+    RUNNER_OS=Linux RUNNER_ARCH=X64 AXOCOATL_VERSION="$default_tag" AXOCOATL_SHA256= AXOCOATL_BINARY= \
     FAKE_RELEASES="$releases" FAKE_CURL_LOG="$run.curl" "$@" \
     "$action_dir/install.sh" >"$run.log" 2>&1 || status=$?
   printf '%s\n' "$status" >"$run.status"
@@ -693,23 +753,25 @@ installed() {
 
 run_install x64
 installed x64 passes \
-  "https://github.com/axocoatl/axocoatl/releases/download/v1.4.0/axocoatl-v1.4.0-x86_64-unknown-linux-gnu.tar.gz" \
-  "https://github.com/axocoatl/axocoatl/releases/download/v1.4.0/axocoatl-v1.4.0-x86_64-unknown-linux-gnu.tar.gz.sha256" \
-  "Installed axocoatl 1.4.0"
+  "https://github.com/axocoatl/axocoatl/releases/download/$default_tag/axocoatl-$default_tag-x86_64-unknown-linux-gnu.tar.gz" \
+  "https://github.com/axocoatl/axocoatl/releases/download/$default_tag/axocoatl-$default_tag-x86_64-unknown-linux-gnu.tar.gz.sha256" \
+  "Installed axocoatl $default_version"
 run_install arm64 RUNNER_ARCH=ARM64
-installed arm64 passes "axocoatl-v1.4.0-aarch64-unknown-linux-gnu.tar.gz"
+installed arm64 passes "axocoatl-$default_tag-aarch64-unknown-linux-gnu.tar.gz"
 run_install pinned AXOCOATL_SHA256="$x64_sha"
 installed pinned passes "as the sha256 input pins"
 run_install pinned-other AXOCOATL_SHA256="$(printf 'x' | sha256_hex)"
 installed pinned-other fails "but the sha256 input pins"
-run_install bad-checksum AXOCOATL_VERSION=v1.4.2
+run_install bad-checksum AXOCOATL_VERSION=v0.9.2
 installed bad-checksum fails "but the release's checksum file says"
-run_install bad-manifest AXOCOATL_VERSION=v1.4.3
+run_install bad-manifest AXOCOATL_VERSION=v0.9.3
 installed bad-manifest fails "must be exactly one line"
-run_install wrong-version AXOCOATL_VERSION=v1.4.1
-installed wrong-version fails "says 'axocoatl 1.3.1', not 'axocoatl 1.4.1'"
+run_install wrong-version AXOCOATL_VERSION=v0.9.1
+installed wrong-version fails "says 'axocoatl 0.8.1', not 'axocoatl 0.9.1'"
+# A release that is not published, as the default is at a commit that is not
+# released yet: the step says so and names the binary input.
 run_install missing-release AXOCOATL_VERSION=v9.9.9
-installed missing-release fails "could not download"
+installed missing-release fails "could not download" "is release v9.9.9 published?" "binary input"
 run_install not-a-tag AXOCOATL_VERSION=latest
 installed not-a-tag fails "is not a release tag"
 run_install macos RUNNER_OS=macOS RUNNER_ARCH=ARM64

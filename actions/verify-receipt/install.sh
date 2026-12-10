@@ -5,7 +5,7 @@
 # use an executable already on the runner. Either way, the executable's path
 # is this step's `binary` output.
 #
-# Environment: AXOCOATL_VERSION (a release tag such as v1.4.0),
+# Environment: AXOCOATL_VERSION (a release tag, vX.Y.Z),
 # AXOCOATL_SHA256 (optional), AXOCOATL_BINARY (optional), RUNNER_OS,
 # RUNNER_ARCH, RUNNER_TEMP and GITHUB_OUTPUT as GitHub Actions sets them.
 set -euo pipefail
@@ -39,7 +39,7 @@ fi
 
 tag=${AXOCOATL_VERSION:-}
 [[ $tag =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] \
-  || fail "version: '$tag' is not a release tag such as v1.4.0"
+  || fail "version: '$tag' is not a release tag (vX.Y.Z)"
 
 case "${RUNNER_OS:-}:${RUNNER_ARCH:-}" in
   Linux:X64) target=x86_64-unknown-linux-gnu ;;
@@ -61,7 +61,7 @@ download() {
 }
 
 download "$url" "$work/$archive" \
-  || fail "could not download $url (does release $tag exist?)"
+  || fail "could not download $url (is release $tag published? To check a build that is not released, give the action's binary input)"
 download "$url.sha256" "$work/$archive.sha256" \
   || fail "could not download $url.sha256"
 
