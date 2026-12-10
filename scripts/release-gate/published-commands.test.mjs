@@ -8,8 +8,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  commandsOf, decodeEntities, firstCommand, htmlBlocks, installCommand, installPage, logicalLines, outputPath,
-  missingCommands, readmeRunCommand, stripComment, yamlBlock,
+  candidateWorkflow, commandsOf, decodeEntities, firstCommand, htmlBlocks, installCommand, installPage, logicalLines,
+  outputPath, missingCommands, readmeRunCommand, stripComment, yamlBlock,
 } from './published-commands.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -132,6 +132,58 @@ test('Markdown fences of other languages are not commands, and a yaml block can 
   assert.throws(() => yamlBlock('doc.mdx', 'missing', source), /no yaml block/);
 });
 
+
+test('a release candidate runs the docs workflow at its own commit with its own verifier', () => {
+  const docs = path.join(REPO, 'sites/docs/src/content/docs/workbench/receipts.mdx');
+  const commit = 'c'.repeat(40);
+  const sha256 = 'a'.repeat(64);
+  const archive = 'axocoatl-v9.8.7-x86_64-unknown-linux-gnu.tar.gz';
+  const candidate = { commit, release: 'gate-candidate', archive, sha256 };
+  const strict = yamlBlock(docs, "startsWith(github.head_ref, 'axocoatl/')");
+  const workflow = candidateWorkflow(strict, candidate);
+  const lines = workflow.split('\n');
+  const step = lines.indexOf(`      - uses: axocoatl/axocoatl/actions/verify-receipt@${commit}`);
+  assert.notEqual(step, -1, workflow);
+  // No release tag is left for the Action to download, and no input but the binary.
+  assert.doesNotMatch(workflow, /verify-receipt@v\d/);
+  assert.deepEqual(lines.slice(step + 1).filter((line) => line.trim()), [
+    '        with:',
+    '          binary: ${{ runner.temp }}/axocoatl-candidate/axocoatl',
+  ]);
+  // The verifier is fetched, checked against the gate's digest and extracted first.
+  const fetch = lines.indexOf("      - name: Fetch the candidate's verifier");
+  assert.ok(fetch !== -1 && fetch < step, workflow);
+  const script = lines.slice(fetch, step).join('\n');
+  assert.match(script, new RegExp(`gh release download gate-candidate --repo "\\$GITHUB_REPOSITORY" --pattern ${archive.replaceAll('.', '\\.')}\n`));
+  assert.ok(script.includes(`printf '%s  %s\\n' ${sha256} ${archive} | sha256sum --check --strict\n`), script);
+  assert.ok(script.indexOf('sha256sum --check') < script.indexOf(`tar -xzf ${archive} axocoatl`), script);
+  // Everything before the two steps is the docs' workflow, unchanged.
+  assert.equal(lines.slice(0, fetch).join('\n'), strict.split('\n').slice(0, fetch).join('\n'));
+  assert.match(workflow, /if: startsWith\(github\.head_ref, 'axocoatl\/'\)/);
+  assert.doesNotMatch(workflow, /require-receipt: false/);
+
+  // The lenient docs workflow keeps its own inputs beside the binary.
+  const lenient = candidateWorkflow(yamlBlock(docs, 'require-receipt: false'), candidate).split('\n');
+  const lenientStep = lenient.indexOf(`      - uses: axocoatl/axocoatl/actions/verify-receipt@${commit}`);
+  assert.deepEqual(lenient.slice(lenientStep + 1).filter((line) => line.trim()), [
+    '        with:',
+    '          binary: ${{ runner.temp }}/axocoatl-candidate/axocoatl',
+    '          require-receipt: false',
+  ]);
+
+  // Refused: a workflow that already chooses a verifier, uses the Action
+  // twice or not at all, runs elsewhere, or values that are not what they claim.
+  const uses = '      - uses: axocoatl/axocoatl/actions/verify-receipt@v9.8.7';
+  assert.throws(() => candidateWorkflow(`${strict.trimEnd()}\n        with:\n          version: v9.8.6\n`, candidate), /already chooses the verifier/);
+  assert.throws(() => candidateWorkflow(`${strict.trimEnd()}\n${uses}\n`, candidate), /2 times, not once/);
+  assert.throws(() => candidateWorkflow('jobs:\n  receipt:\n    runs-on: ubuntu-24.04\n', candidate), /0 times, not once/);
+  assert.throws(() => candidateWorkflow(strict.replace('ubuntu-24.04', 'ubuntu-24.04-arm'), candidate), /does not run on ubuntu-24\.04/);
+  assert.throws(() => candidateWorkflow(strict, { ...candidate, commit: 'main' }), /full lowercase SHA/);
+  assert.throws(() => candidateWorkflow(strict, { ...candidate, sha256: 'A'.repeat(64) }), /64 lowercase hex/);
+  assert.throws(() => candidateWorkflow(strict, { ...candidate, archive: 'axocoatl-v9.8.7-aarch64-apple-darwin.tar.gz' }), /x86_64-unknown-linux-gnu/);
+  assert.throws(() => candidateWorkflow(strict, { ...candidate, archive: 'axocoatl-v9.8.7-x86_64-unknown-linux-gnu.tar.gz; rm -rf .' }), /x86_64-unknown-linux-gnu/);
+  assert.throws(() => candidateWorkflow(strict, { ...candidate, release: 'a b' }), /plain tag name/);
+});
 
 test('run output paths resolve only the documented evidence variable, never arbitrary shell expressions', () => {
   const repo = '/tmp/example checkout';

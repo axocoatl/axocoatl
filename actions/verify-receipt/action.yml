@@ -8,10 +8,13 @@ author: Axocoatl
 inputs:
   version:
     description: >-
-      The Axocoatl release to install, as its tag. The archive for this runner (Linux
-      x86_64 or ARM64) is checked against the release's published SHA-256 file.
+      The Axocoatl release to install, as its tag. The default is the release this
+      copy of the action ships with, so a workflow pinned to that release's tag
+      installs that release. (The copies at v1.5.3 and earlier tags default to v1.4.0.)
+      The archive for this runner (Linux x86_64 or ARM64) is checked against the
+      release's published SHA-256 file.
     required: false
-    default: v1.4.0
+    default: v1.5.3
   sha256:
     description: >-
       The SHA-256 the release archive for this runner must also have. Leave empty to
@@ -51,7 +54,9 @@ inputs:
   binary:
     description: >-
       An `axocoatl` executable already on the runner to use instead of downloading the
-      release (for testing a build).
+      release. This is how a build is tested before its release is published: at a
+      commit that is not released yet, the default `version` names a tag whose archives
+      do not exist.
     required: false
     default: ''
 

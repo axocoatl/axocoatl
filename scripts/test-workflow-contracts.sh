@@ -2,7 +2,9 @@
 # Exercise scripts/check-workflow-contracts.rb's live-verify rules on a
 # throwaway copy of this checkout: the copy as it is passes, and each change
 # that would build the verification-only live-verify feature into a binary,
-# or name or turn it on, fails with the expected message. Network-free.
+# or name or turn it on, fails with the expected message. So does each change
+# that lets the verify-receipt action's default version, or a page that names
+# the tag to pin it to, drift from the workspace version. Network-free.
 set -euo pipefail
 
 [[ $# -eq 0 ]] || {
@@ -140,6 +142,33 @@ with_change refused 'an action using an undeclared input' \
   'uses undeclared input keyfile' \
   "ruby -EUTF-8:UTF-8 -e 'p = \"actions/verify-receipt/action.yml\"; s = File.read(p); s.sub!(%q(inputs.keys-file }}), %q(inputs.keyfile }})) or abort(\"no anchor\"); File.write(p, s)'" \
   actions/verify-receipt/action.yml
+
+# The verify-receipt action installs the release it ships with: its default
+# and the pages that name a tag to pin follow the workspace version.
+with_change refused 'a verify-receipt default that names another release' \
+  'its version input defaults to "v0.0.1", not "v' \
+  "ruby -EUTF-8:UTF-8 -e 'p = \"actions/verify-receipt/action.yml\"; s = File.read(p); s.sub!(/^    default: v[0-9][^\\n]*\$/, \"    default: v0.0.1\") or abort(\"no anchor\"); File.write(p, s)'" \
+  actions/verify-receipt/action.yml
+
+with_change refused 'a workspace version the verify-receipt default did not follow' \
+  ', not "v99.0.0", the release it ships with' \
+  "ruby -EUTF-8:UTF-8 -e 'p = \"Cargo.toml\"; s = File.read(p); s.sub!(/^(\\[workspace\\.package\\]\\nversion = )\"[^\"]+\"/, %q(\\\\1\"99.0.0\")) or abort(\"no anchor\"); File.write(p, s)'" \
+  Cargo.toml
+
+with_change refused 'a docs example that pins verify-receipt to another release' \
+  'names verify-receipt@v0.0.1, not verify-receipt@v' \
+  "ruby -EUTF-8:UTF-8 -e 'p = \"sites/docs/src/content/docs/workbench/receipts.mdx\"; s = File.read(p); s.sub!(/(actions\\/verify-receipt@)v[0-9][0-9A-Za-z.+-]*/, %q(\\\\1v0.0.1)) or abort(\"no anchor\"); File.write(p, s)'" \
+  sites/docs/src/content/docs/workbench/receipts.mdx
+
+with_change refused 'a marketing page that pins verify-receipt to another release' \
+  'sites/marketing/index.html: names verify-receipt@v0.0.1' \
+  "ruby -EUTF-8:UTF-8 -e 'p = \"sites/marketing/index.html\"; s = File.read(p); s.sub!(/(actions\\/verify-receipt@)v[0-9][0-9A-Za-z.+-]*/, %q(\\\\1v0.0.1)) or abort(\"no anchor\"); File.write(p, s)'" \
+  sites/marketing/index.html
+
+with_change refused 'an inputs table that shows another version default' \
+  "shows the action's version default as v0.0.1" \
+  "ruby -EUTF-8:UTF-8 -e 'p = \"sites/docs/src/content/docs/workbench/receipts.mdx\"; s = File.read(p); s.sub!(/^(\\| \`version\` \\| \`)v[^\`]*/, %q(\\\\1v0.0.1)) or abort(\"no anchor\"); File.write(p, s)'" \
+  sites/docs/src/content/docs/workbench/receipts.mdx
 
 with_change refused 'a build that does not wait for the new-user evidence' \
   'build.needs is' \

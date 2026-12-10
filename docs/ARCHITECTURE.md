@@ -957,10 +957,12 @@ inode change time) and an existing branch; HEAD, the index, the current branch a
 working tree are unchanged. The commit carries the trailers `Axocoatl-Run` and
 `Axocoatl-Receipt` (the statement's SHA-256).
 Opt-in, it pushes without `--force` to a new remote branch that is not the default branch
-and opens a pull request with `gh`, whose body carries a Receipt section, checks, review,
-adjudications, findings, not-covered entries, warnings and the run id, and ends with the
-envelope in an `<!-- axocoatl-receipt:v1 … -->` block that the body's length cut never
-reaches.
+and opens a pull request with `gh`. Its body opens with one verdict line, the task, the
+changed files, each required check with its result and the model that reviewed; a
+collapsed block holds the full run report (a Receipt section, checks, review,
+adjudications, findings, not-covered entries, warnings and the run id); and it ends with
+the envelope in an `<!-- axocoatl-receipt:v1 … -->` block that the body's length cut never
+reaches. The body links to nothing that only the daemon serves.
 
 **Runtime policy.** A native OpenRouter call that its endpoint fails before it produced
 anything (an upstream 429, a 408 or 5xx, a timeout or closed connection, an endpoint

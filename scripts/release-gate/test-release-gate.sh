@@ -1163,10 +1163,27 @@ fi
   printf '%s' "$strict" | grep -q 'verify-receipt@'
   if printf '%s' "$strict" | grep -q 'require-receipt: false'; then echo "the strict workflow sets require-receipt: false" >&2; exit 1; fi
   grep -q "Verified the receipt of run %s" "$repo_root/actions/verify-receipt/verify.sh"
+  # A candidate's release is not published, so the gate gives the Action the
+  # candidate's own verifier: the workflow it pushes pins the Action to the
+  # candidate commit, checks the archive's digest on the runner and passes
+  # the binary, and the gate requires the Action's log to say it used it.
+  candidate_commit=$(printf 'c%.0s' $(seq 1 40))
+  candidate_sha=$(printf 'a%.0s' $(seq 1 64))
+  candidate=$(node "$script_dir/published-commands.mjs" candidate-workflow "$repo_root/sites/docs/src/content/docs/workbench/receipts.mdx" \
+    "startsWith(github.head_ref, 'axocoatl/')" "$candidate_commit" gate-candidate axocoatl-v9.8.7-x86_64-unknown-linux-gnu.tar.gz "$candidate_sha")
+  printf '%s' "$candidate" | grep -q "actions/verify-receipt@$candidate_commit\$"
+  printf '%s' "$candidate" | grep -q 'binary: \${{ runner.temp }}/axocoatl-candidate/axocoatl$'
+  printf '%s' "$candidate" | grep -q "$candidate_sha axocoatl-v9.8.7-x86_64-unknown-linux-gnu.tar.gz | sha256sum --check --strict\$"
+  if printf '%s' "$candidate" | grep -q 'verify-receipt@v[0-9]'; then echo "the candidate workflow still names a release tag" >&2; exit 1; fi
+  printf '%s' "$candidate" | ruby -ryaml -e 'steps = YAML.safe_load($stdin.read).dig("jobs", "receipt", "steps"); exit(steps.length == 3 && steps[2]["with"].keys == ["binary"] ? 0 : 1)'
+  grep -q 'candidate-workflow "\$docs_page" "\$strict" "\$commit" "\$candidate_release"' "$mac"
+  grep -q 'gh release create "\$candidate_release" --repo "\$pr_repo"' "$mac"
+  grep -q 'grep -qF "(axocoatl \$version), not a downloaded release\."' "$mac"
+  grep -q "printf 'Using %s (%s), not a downloaded release.\\\\n'" "$repo_root/actions/verify-receipt/install.sh"
 )
 mac_status=$?
 if [ "$mac_status" = 0 ]; then
-  pass "C1 paths have their new-user or archive-bound WebKit runner; Last turn N >= 1 (and the driver alike), flushed transcripts, the driver's usage, the docs' strict verify-receipt workflow and the line the gate requires from the Action's log"
+  pass "C1 paths have their new-user or archive-bound WebKit runner; Last turn N >= 1 (and the driver alike), flushed transcripts, the driver's usage, the docs' strict verify-receipt workflow, its candidate form with the candidate's verifier, and the lines the gate requires from the Action's log"
 else
   fail "newuser-mac.sh's paths, questions, driver and workflow"
 fi

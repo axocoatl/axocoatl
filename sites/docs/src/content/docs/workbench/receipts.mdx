@@ -298,17 +298,23 @@ When a run has a receipt, [Keep as PR](/workbench/keep-as-pr/) commits only what
 covers: each path it is about to commit must have the content the receipt gives it, and a
 path the run removed must still be absent. A path edited after the checks judged it is
 refused, naming the path. The commit carries the trailers `Axocoatl-Run: <run id>` and
-`Axocoatl-Receipt: sha256:<SHA-256 of the statement>`, and the pull request description a
-**Receipt** section (signer, verdict, checks, review, writer, files covered, how to
-verify) and the receipt block at its end, which the description's length limit never
-cuts.
+`Axocoatl-Receipt: sha256:<SHA-256 of the statement>`. The pull request description
+names the signing key and the number of files covered beside its verdict line, task,
+changed files, checks and reviewer; its collapsed full report holds a **Receipt** section
+(signer, verdict, checks, review, writer, files covered, how to verify); and the receipt
+block is at its end, which the description's length limit never cuts. Axocoatl 1.5.3 and
+earlier put that **Receipt** section near the top of the description, with no summary
+above it; the receipt block is at the end in both.
 
 ## Checking pull requests in GitHub Actions
 
-The pinned examples below verify **loadout run receipts** using the older verifier
-selected by the action. They do not establish support for native dashboard receipts.
-To verify a native turn receipt in CI, use a current native-receipt-capable binary
-and the offline command above with a trusted key supplied by the base branch.
+The examples below pin the action to a release tag, and a tag's copy of the action
+never changes. From the first release after 1.5.3, that copy installs its own release,
+so the pin alone picks the verifier. The `v1.5.3` tag and every earlier one carry a copy
+that installs Axocoatl 1.4.0 unless `version` says otherwise. Axocoatl 1.4.0 reads
+loadout run receipts, the kind Keep as PR puts in a description, and not dashboard turn
+receipts. Pinned to `v1.5.3`, add `version: v1.5.3` under `with:` to check receipts
+with Axocoatl 1.5.3, which reads both.
 
 `axocoatl/axocoatl/actions/verify-receipt` is a composite action that checks the receipt a
 pull request's description carries, the way Keep as PR puts it there. Both are for GitHub
@@ -350,7 +356,7 @@ through a pull request of its own:
            with:
              ref: ${{ github.event.pull_request.head.sha }}
              persist-credentials: false
-         - uses: axocoatl/axocoatl/actions/verify-receipt@v1.4.0
+         - uses: axocoatl/axocoatl/actions/verify-receipt@v1.5.3
            with:
              require-receipt: false
    ```
@@ -384,7 +390,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: axocoatl/axocoatl/actions/verify-receipt@v1.4.0
+      - uses: axocoatl/axocoatl/actions/verify-receipt@v1.5.3
 ```
 
 The action runs on Linux x86_64 and ARM64 runners and needs `git`, `gh` and `jq`, which
@@ -425,14 +431,14 @@ the run for the new head decides.
 
 | Input | Default | |
 | --- | --- | --- |
-| `version` | `v1.4.0` | The Axocoatl release to install |
+| `version` | `v1.5.3` | The Axocoatl release to install. From the first release after 1.5.3 the default is the release the action's tag names; the copies at `v1.5.3` and earlier tags default to `v1.4.0` |
 | `sha256` | (empty) | A SHA-256 the release archive must also have |
 | `keys-file` | `.axocoatl/receipt-keys` | The trusted-keys file, read at the base commit |
 | `require-receipt` | `true` | Fail a pull request without a receipt |
 | `require-pass` | `true` | Fail a receipt whose verdict is not `pass` |
 | `allow-uncovered-files` | `false` | Let changed files the receipt does not cover through, as warnings |
 | `github-token` | `github.token` | The token `gh` reads the keys file and the changed files with |
-| `binary` | (empty) | An `axocoatl` already on the runner, used instead of downloading |
+| `binary` | (empty) | An `axocoatl` already on the runner, used instead of downloading: how a build is checked before its release is published |
 
 Its outputs are `result` (`valid`, `missing`, or why it failed: `malformed`, `invalid`,
 `untrusted`, `mismatch`, `uncovered`, `not-passed`, `error`), `run-id`, `verdict` and

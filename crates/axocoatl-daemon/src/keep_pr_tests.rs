@@ -294,32 +294,164 @@ fn default_branch_and_title_come_from_the_run() {
     assert_eq!(commit_title(&titled, &outcome), "Fix pagination");
 }
 
+/// The paths Keep committed for the fixture's run, as the body lists them.
+fn kept_paths_of_the_run() -> Vec<String> {
+    vec!["a.txt".into(), "b.txt".into(), "src/new.rs".into()]
+}
+
+/// The part of a body a reader sees without opening anything, and the
+/// collapsed full report.
+fn summary_and_report(body: &str) -> (&str, &str) {
+    let (summary, rest) = body
+        .split_once("\n<details>\n<summary>Full run report</summary>\n")
+        .unwrap_or_else(|| panic!("no collapsed report in\n{body}"));
+    let (report, _) = rest
+        .split_once("\n</details>\n")
+        .unwrap_or_else(|| panic!("the report is not closed in\n{body}"));
+    (summary, report)
+}
+
+/// The body opens with one verdict line, then the task, the changed files,
+/// each required check with its result and the model that reviewed; the
+/// rest is the collapsed report. Nothing in it points at the daemon's API,
+/// which a reader on GitHub cannot open.
 #[test]
-fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
-    let body = pr_body(&outcome(), None).unwrap();
+fn the_body_opens_with_the_verdict_the_task_the_files_the_checks_and_the_reviewer() {
+    let body = pr_body(&outcome(), None, &kept_paths_of_the_run()).unwrap();
+    assert_eq!(
+        body.lines().next().unwrap(),
+        "**Axocoatl run: passed.** Required checks: 1 of 1 passed. Review: approved by \
+         `openrouter:openai/gpt-oss-120b`."
+    );
+    let (summary, report) = summary_and_report(&body);
+    // In this order, before the collapsed report.
+    let mut from = 0;
     for needle in [
-        "### Checks",
+        "**Axocoatl run: passed.**",
+        "\n### Task\n\n> Fix the off-by-one in pagination\n> Second line\n",
+        "\n### Changed files\n\n- `a.txt`\n- `b.txt`\n- `src/new.rs`\n",
+        "\n### Checks\n\n| Check | Result | Tests | Command |\n|---|---|---|---|\n\
+         | tests | passed | 12 passed, 0 failed, 1 skipped, 0 errors | npm test |\n",
+        "\n### Review\n\n- Reviewer: `openrouter:openai/gpt-oss-120b`, **approved**, 2 of 3 rounds\n",
+        "- Warning: The reviewer runs the writer's model.\n",
+        "\nThe full report below also lists 1 finding, 1 warning.\n",
+        "\n### Receipt\n\nThis run has no signed receipt, so this pull request carries none.\n",
+    ] {
+        let at = summary[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing or out of order {needle:?} in\n{summary}"));
+        from += at + needle.len();
+    }
+    // The summary holds no table but the checks, and no run internals.
+    for hidden in [
+        "Adjudications",
+        "Findings",
+        "Usage",
+        "Session",
+        SESSION,
+        RUN,
+    ] {
+        assert!(!summary.contains(hidden), "{hidden:?} in\n{summary}");
+    }
+    // No pointer to an endpoint only the computer that ran the run serves.
+    for unreachable in ["/api/", "GET ", "localhost", "127.0.0.1"] {
+        assert!(!body.contains(unreachable), "{unreachable:?} in\n{body}");
+    }
+    // The page is the summary, one collapsed block, and nothing after it.
+    assert_eq!(body.matches("<details>").count(), 1);
+    assert_eq!(body.matches("</details>").count(), 1);
+    assert!(body.ends_with("\n</details>\n"), "{body}");
+    // GitHub renders Markdown inside <details> only after a blank line.
+    assert!(report.starts_with("\n#### Run\n\n"), "{report}");
+
+    let mut bare = outcome();
+    bare.checks.clear();
+    bare.review = None;
+    bare.warnings.clear();
+    bare.findings.clear();
+    let body = pr_body(&bare, None, &[]).unwrap();
+    assert_eq!(
+        body.lines().next().unwrap(),
+        "**Axocoatl run: passed.** Required checks: none. Review: none required."
+    );
+    let (summary, _) = summary_and_report(&body);
+    assert!(summary.contains("None listed: see this pull request's Files changed tab."));
+    assert!(
+        !summary.contains("The full report below also lists"),
+        "{summary}"
+    );
+
+    // A run that did not pass says why at the top, and counts what failed.
+    let mut failed = outcome();
+    failed.verdict = RunVerdict::ChecksFailed;
+    failed.exit_code = 1;
+    failed.checks[0].state = CheckState::Failed;
+    failed.attention = vec!["the required check tests failed".into()];
+    let review = failed.review.as_mut().unwrap();
+    review.passed = false;
+    let body = pr_body(&failed, None, &kept_paths_of_the_run()).unwrap();
+    assert!(
+        body.starts_with(
+            "**Axocoatl run: required checks failed.** Required checks: 0 of 1 passed. Review: \
+             not approved by `openrouter:openai/gpt-oss-120b`.\n\n\
+             - Needs attention: the required check tests failed\n\n### Task\n"
+        ),
+        "{body}"
+    );
+
+    // More files and checks than the top lists: it says how many more and
+    // where they are.
+    let many: Vec<String> = (0..60).map(|index| format!("src/f{index:02}.rs")).collect();
+    let mut checked = outcome();
+    let check = checked.checks[0].clone();
+    checked.checks = (0..25)
+        .map(|index| {
+            let mut check = check.clone();
+            check.name = format!("check-{index:02}");
+            check
+        })
+        .collect();
+    let body = pr_body(&checked, None, &many).unwrap();
+    let (summary, report) = summary_and_report(&body);
+    assert!(summary
+        .contains("- `src/f49.rs`\n- …and 10 more: the Files changed tab lists every one.\n"));
+    assert!(!summary.contains("src/f50.rs"));
+    assert!(summary.contains("| check-19 |") && !summary.contains("| check-20 |"));
+    assert!(summary.contains("\n…and 5 more checks in the full report.\n"));
+    assert!(report.contains("| check-24 | passed | 0 |"));
+    assert!(body.starts_with("**Axocoatl run: passed.** Required checks: 25 of 25 passed."));
+}
+
+#[test]
+fn the_full_report_carries_checks_review_adjudications_not_covered_and_the_record() {
+    let body = pr_body(&outcome(), None, &kept_paths_of_the_run()).unwrap();
+    let (_, report) = summary_and_report(&body);
+    for needle in [
+        "#### Run",
+        "- Verdict: **passed** (exit code 0)",
+        "- Loadout: `fix@1` (built-in) `sha256:abababababababab`",
+        &format!("- Session: `{SESSION}`"),
+        &format!("- Run: `{RUN}`"),
+        "#### Checks",
         "| tests | passed | 0 | 12 passed, 0 failed, 1 skipped, 0 errors (junit) | npm test |",
-        "### Review",
-        "`openrouter:openai/gpt-oss-120b`",
-        "**approved**",
+        "#### Review",
+        "Reviewer `openrouter:openai/gpt-oss-120b`: **approved** (approved), 2 of 3 rounds.",
         "| 1 | changes | F1, F2 | yes |",
-        "### Adjudications",
+        "#### Adjudications",
         "| 1 | F1: off by one in page \\| size | accept |",
         "| 1 | F2: missing test | reject | covered by pagination.test.ts already |",
-        "### Findings",
+        "#### Findings",
         "fails on clean build: .axocoatl/qa/b2.spec.ts",
-        "### Not covered",
+        "#### Not covered",
         "Nothing: every area",
-        "### Warnings",
+        "#### Warnings",
         "`same_model_reviewer`",
         "known subtotal",
-        "### Record",
-        RUN,
+        "#### Record",
+        &format!("in its record, `{RUN}`, on the computer that ran it."),
         &format!("axocoatl record verify {RUN}.axorecord.jsonl"),
-        &format!("GET /api/runs/{RUN}/record"),
     ] {
-        assert!(body.contains(needle), "missing {needle:?} in\n{body}");
+        assert!(report.contains(needle), "missing {needle:?} in\n{report}");
     }
     // Quoted run text cannot mention people, inject HTML or break a table.
     assert!(!body.contains("@maintainers"), "{body}");
@@ -338,16 +470,25 @@ fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
     failing.review = None;
     failing.adjudications.clear();
     failing.checks.clear();
-    let body = pr_body(&failing, None).unwrap();
+    let body = pr_body(&failing, None, &kept_paths_of_the_run()).unwrap();
+    let (summary, report) = summary_and_report(&body);
     // The Outcome's one rendering of why (`NotCovered::reason`), Markdown
     // escaped.
     assert!(
-        body.contains("- **gift cards**: provider\\_refusal: classifier stop"),
+        report.contains("- **gift cards**: provider\\_refusal: classifier stop"),
         "{body}"
     );
-    assert!(body.contains("This run had no required review."));
-    assert!(body.contains("This run had no required checks."));
-    assert!(body.contains("nothing to adjudicate"));
+    // Both parts say there was no check and no review, and the top counts
+    // what the report lists.
+    for part in [summary, report] {
+        assert!(part.contains("This run had no required review."), "{part}");
+        assert!(part.contains("This run had no required checks."), "{part}");
+    }
+    assert!(
+        summary.contains("also lists 1 finding, 1 entry not covered, 1 warning."),
+        "{summary}"
+    );
+    assert!(report.contains("nothing to adjudicate"));
 
     let mut huge = outcome();
     huge.adjudications = (0..500)
@@ -360,7 +501,7 @@ fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
             writer_generation: None,
         })
         .collect();
-    let body = pr_body(&huge, None).unwrap();
+    let body = pr_body(&huge, None, &kept_paths_of_the_run()).unwrap();
     assert!(body.chars().count() < MAX_BODY_CHARS + 200);
     assert!(body.contains("…and 400 more adjudications in the run record."));
     assert!(body.contains("**missing**"));
@@ -369,13 +510,13 @@ fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
     // A cost the run does not know (a Codex writer's on a model without a
     // price) is what was reserved, never a price; one computed from a Codex
     // writer's reported tokens says so.
-    assert!(pr_body(&outcome(), None)
+    assert!(pr_body(&outcome(), None, &kept_paths_of_the_run())
         .unwrap()
         .contains("output tokens, $0.0123"));
     let mut computed = outcome();
     computed.usage.cost_computed = true;
     computed.usage.complete = true;
-    let body = pr_body(&computed, None).unwrap();
+    let body = pr_body(&computed, None, &kept_paths_of_the_run()).unwrap();
     assert!(
         body.contains(
             "300 output tokens, $0.0123 (includes cost computed from reported tokens at list \
@@ -385,7 +526,7 @@ fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
     );
     let mut codex = outcome();
     codex.usage.cost_known = false;
-    let body = pr_body(&codex, None).unwrap();
+    let body = pr_body(&codex, None, &kept_paths_of_the_run()).unwrap();
     assert!(
         body.contains("300 output tokens, cost unknown (reserved up to $0.0123)"),
         "{body}"
@@ -394,7 +535,7 @@ fn the_body_carries_checks_review_adjudications_not_covered_and_the_record() {
     let mut other = outcome();
     other.schema = "axocoatl.run-outcome/9".into();
     assert!(matches!(
-        pr_body(&other, None),
+        pr_body(&other, None, &kept_paths_of_the_run()),
         Err(KeepPrError::Refused(_))
     ));
 }
@@ -1285,7 +1426,18 @@ async fn open_pr_pushes_without_force_and_gives_gh_the_body_file() {
     ] {
         assert!(body.contains(needle), "{needle} missing from\n{body}");
     }
-    assert_eq!(body, pr_body(&outcome(), None).unwrap());
+    // The body lists the paths this Keep committed.
+    assert_eq!(body, pr_body(&outcome(), None, &kept.paths).unwrap());
+    let listed: String = kept
+        .paths
+        .iter()
+        .map(|path| format!("- `{path}`\n"))
+        .collect();
+    assert!(!kept.paths.is_empty());
+    assert!(
+        body.contains(&format!("\n### Changed files\n\n{listed}\n### Checks\n")),
+        "{body}"
+    );
 }
 
 #[cfg(unix)]
@@ -2020,9 +2172,9 @@ fn run_receipt(key: &crate::receipt_key::SigningKey) -> OpenedReceipt {
 }
 
 /// With a receipt, Keep commits what it covers; the commit names the run
-/// and the receipt in trailers; the pull request body has a Receipt section
-/// near the top and the receipt itself at the end, which parses back to the
-/// signed envelope.
+/// and the receipt in trailers; the pull request body says near the top
+/// which key signed, has a Receipt section in its full report, and ends with
+/// the receipt itself, which parses back to the signed envelope.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_kept_run_with_a_receipt_carries_it_in_trailers_and_the_body() {
@@ -2061,9 +2213,28 @@ async fn a_kept_run_with_a_receipt_carries_it_in_trailers_and_the_body() {
         format!("{RUN}\n{}", receipt.payload_digest())
     );
     let body = std::fs::read_to_string(&fixture.gh_body).unwrap();
-    assert_eq!(body, pr_body(&outcome(), Some(&receipt)).unwrap());
-    let section = body.find("### Receipt").unwrap();
-    assert!(section < body.find("### Record").unwrap());
+    assert_eq!(
+        body,
+        pr_body(&outcome(), Some(&receipt), &kept.paths).unwrap()
+    );
+    let (summary, report) = summary_and_report(&body);
+    // The top: the changed files with the removed one marked, the writer the
+    // receipt names beside the reviewer, and the receipt in a line.
+    for needle in [
+        "\n### Changed files\n\n- `a.txt`\n- `b.txt` (removed)\n- `src/new.rs`\n",
+        "- Reviewer: `openrouter:openai/gpt-oss-120b`, **approved**, 2 of 3 rounds\n\
+         - Writer: `ollama:qwen3-coder:30b`\n",
+        &format!(
+            "\n### Receipt\n\nSigned by key `{}`, covering 2 files and 1 removed path. A receipt \
+             shows which key signed these facts; it does not show that the change is correct. \
+             The full report says how to verify it.\n",
+            key.public().short_id()
+        ),
+    ] {
+        assert!(summary.contains(needle), "missing {needle:?} in\n{summary}");
+    }
+    let section = report.find("#### Receipt").unwrap();
+    assert!(section < report.find("#### Record").unwrap());
     for needle in [
         &format!("Signed by key `{}`", key.public().short_id()),
         "- Verdict: **passed** (exit code 0)",
@@ -2073,8 +2244,16 @@ async fn a_kept_run_with_a_receipt_carries_it_in_trailers_and_the_body() {
         "- Files covered: 2 (as the required checks judged them), removed: 1",
         "axocoatl receipt verify body.md --keys trusted-keys --repo .",
     ] {
-        assert!(body.contains(needle), "missing {needle:?} in\n{body}");
+        assert!(report.contains(needle), "missing {needle:?} in\n{report}");
     }
+    // The receipt block is the last thing in the body, after the collapsed
+    // report, in the format the verify-receipt Action reads.
+    let block = receipt_v1::pr_block(&receipt.envelope);
+    assert!(
+        body.ends_with(&format!("\n</details>\n\n{block}\n")),
+        "{body}"
+    );
+    assert_eq!(body.matches(receipt_v1::PR_BLOCK_START).count(), 1);
     assert!(body.trim_end().ends_with("-->"), "{body}");
     let parsed = receipt_v1::open_receipt(body.as_bytes()).unwrap();
     assert_eq!(parsed.envelope, receipt.envelope);
@@ -2347,13 +2526,78 @@ fn the_receipt_block_survives_the_body_cut_and_bad_receipts_are_refused() {
             repro: None,
         })
         .collect();
-    let body = pr_body(&huge, Some(&receipt)).unwrap();
+    let body = pr_body(&huge, Some(&receipt), &kept_paths_of_the_run()).unwrap();
     assert!(body.contains("…cut to fit a pull request body"), "not cut");
-    assert!(body.chars().count() <= MAX_BODY_CHARS + 200);
+    assert!(body.chars().count() <= MAX_BODY_CHARS);
     assert_eq!(
         receipt_v1::open_receipt(body.as_bytes()).unwrap().envelope,
         receipt.envelope
     );
+    // The cut takes whole lines from the end of the report: the top is
+    // whole, the collapsed block is closed, and the receipt block follows it.
+    let (summary, report) = summary_and_report(&body);
+    assert_eq!(
+        summary,
+        body_summary(&huge, Some(&receipt), true, &kept_paths_of_the_run())
+    );
+    assert!(
+        report.ends_with(&format!(
+            " |\n\n…cut to fit a pull request body; the run record `{RUN}` has everything.\n"
+        )),
+        "{}",
+        &report[report.len().saturating_sub(400)..]
+    );
+    assert_eq!(body.matches("</details>").count(), 1);
+    assert!(body.ends_with(&format!(
+        "\n</details>\n\n{}\n",
+        receipt_v1::pr_block(&receipt.envelope)
+    )));
+
+    // A cut that lands inside a code fence closes it, so the fence cannot
+    // swallow what follows.
+    assert_eq!(
+        cut_lines(
+            "one\n```sh\naxocoatl receipt verify body.md\n```\nend\n",
+            20
+        )
+        .as_deref(),
+        Some("one\n```sh\n```\n")
+    );
+    assert_eq!(cut_lines("one\ntwo\n", 8), None);
+    assert_eq!(cut_lines("one\ntwo\n", 7).as_deref(), Some("one\n"));
+    assert_eq!(cut_lines("a long first line", 5).as_deref(), Some(""));
+
+    // A receipt too large for a description is left out; the body says so at
+    // the top and says where it is, without naming the daemon's API.
+    let many: Vec<serde_json::Value> = (0..700)
+        .map(|index| {
+            serde_json::json!({"name": format!("src/generated/module_{index:04}.rs"),
+                "digest": {"sha256": "0".repeat(64)}})
+        })
+        .collect();
+    let large = signed_receipt_of(&key, many, &[]);
+    assert!(
+        receipt_v1::pr_block(&large.envelope).chars().count() > MAX_RECEIPT_BLOCK_CHARS,
+        "the fixture's receipt fits a description"
+    );
+    let body = pr_body(&outcome(), Some(&large), &kept_paths_of_the_run()).unwrap();
+    assert!(!body.contains(receipt_v1::PR_BLOCK_START));
+    let (summary, report) = summary_and_report(&body);
+    assert!(
+        summary.contains(
+            "but the receipt is larger than a pull request description holds, so it is not in \
+             this one. The full report says where it is."
+        ),
+        "{summary}"
+    );
+    assert!(
+        report.contains(
+            "It is on the computer that ran this run: `axocoatl run … --receipt FILE` writes \
+             it, and `axocoatl receipt verify FILE` checks it."
+        ),
+        "{report}"
+    );
+    assert!(!body.contains("/api/"), "{body}");
 
     let mut unsigned = outcome();
     unsigned.warnings.push(RunWarning {
@@ -2361,13 +2605,16 @@ fn the_receipt_block_survives_the_body_cut_and_bad_receipts_are_refused() {
         message: "The run finished, but its receipt could not be signed: the key is unreadable."
             .into(),
     });
-    let body = pr_body(&unsigned, None).unwrap();
-    assert!(
-        body.contains(
-            "This run has no signed receipt (The run finished, but its receipt could not be signed"
-        ),
-        "{body}"
-    );
+    let body = pr_body(&unsigned, None, &kept_paths_of_the_run()).unwrap();
+    let (summary, report) = summary_and_report(&body);
+    for part in [summary, report] {
+        assert!(
+            part.contains(
+                "This run has no signed receipt (The run finished, but its receipt could not be signed"
+            ),
+            "{part}"
+        );
+    }
     assert!(!body.contains(receipt_v1::PR_BLOCK_START));
 
     let record = MemoryRecord::default();

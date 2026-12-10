@@ -131,6 +131,49 @@ composite_actions.each do |path|
   end
 end
 
+# The verify-receipt action installs the release it ships with: its
+# `version` input defaults to the tag of the workspace version, and the pages
+# that tell people which tag to pin the action to name that tag too. An older
+# default installs a verifier that cannot read what the release signs (1.4.0
+# requires a loadout, so it reads no dashboard-turn receipt). At a commit
+# whose version is not released yet the tag has no archives: such a build is
+# checked through the action's `binary` input (docs/RELEASE_GATE.md, "A
+# release candidate and the verify-receipt Action").
+workspace_version = ROOT.join("Cargo.toml").read(encoding: "UTF-8")[
+  /^\[workspace\.package\]\n(?:(?!\[).*\n)*?version\s*=\s*"([^"]+)"/, 1
+]
+if workspace_version.nil?
+  errors << "Cargo.toml: no [workspace.package] version to check the verify-receipt action against"
+else
+  release_tag = "v#{workspace_version}"
+  verify_receipt = ROOT.join("actions/verify-receipt/action.yml")
+  default_version = begin
+    YAML.load_file(verify_receipt).dig("inputs", "version", "default")
+  rescue StandardError
+    nil
+  end
+  unless default_version == release_tag
+    errors << "actions/verify-receipt/action.yml: its version input defaults to #{default_version.inspect}, " \
+              "not #{release_tag.inspect}, the release it ships with (Cargo.toml's workspace version)"
+  end
+  action_pages = `git -C #{ROOT} ls-files --cached --others --exclude-standard -- 'sites/docs/src/content/*.md' 'sites/docs/src/content/*.mdx' 'sites/marketing/*.html' 'README.md' 'llms.txt'`
+                 .lines.map(&:strip).reject(&:empty?).uniq.sort
+  action_pages.each do |relative|
+    # The changelog page quotes what earlier releases shipped.
+    next if relative.start_with?("sites/marketing/changelog/")
+    text = ROOT.join(relative).read(encoding: "UTF-8")
+    text.scan(%r{axocoatl/axocoatl/actions/verify-receipt@([0-9A-Za-z.+-]+)}).flatten.uniq.each do |pinned|
+      next if pinned == release_tag
+      errors << "#{relative}: names verify-receipt@#{pinned}, not verify-receipt@#{release_tag}, the release the action ships with"
+    end
+    # The action's inputs table: the default of `version`.
+    text.scan(/^\|\s*`version`\s*\|\s*`(v[^`]*)`\s*\|/).flatten.uniq.each do |shown|
+      next if shown == release_tag
+      errors << "#{relative}: shows the action's version default as #{shown}, not #{release_tag}"
+    end
+  end
+end
+
 # The workflow examples people copy from the docs pin the same releases.
 docs_examples = `git -C #{ROOT} ls-files --cached --others --exclude-standard -- 'sites/docs/src/content/*.md' 'sites/docs/src/content/*.mdx' 'README.md'`
                 .lines.map(&:strip).reject(&:empty?).uniq.sort
