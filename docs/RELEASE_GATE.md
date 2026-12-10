@@ -1,25 +1,72 @@
 # Release gate: a brand-new user, from zero
 
-No Axocoatl release is published until a machine that has never seen Axocoatl
-goes from the published install command to a first passing, signed run on
-every default path, following only the published copy, unless the logged
-override described below is used. Every live run before
-1.5 reused a machine that was already set up: a running Podman machine,
-Ollama with models already pulled, a `/usr/local/bin` the founder can write
-to, and `~/.local/bin` already on `PATH`. This gate exists so that cannot
-happen again.
+## Status: no rule is in force
+
+Since 2026-12-10, by the founder's decision, this document requires no path.
+The list under "Required paths" holds none. New rules will be written here
+before the next release.
+
+Until then:
+
+- `release.yml`'s evidence check (`check-evidence.mjs`) refuses every release,
+  because the list holds no path. A signed bundle does not change that.
+- The only way past that check is the override under "The override". It
+  covers the evidence check alone. `release.yml` is unchanged, so every other
+  job it needs before it publishes still has to pass: the builds, the product
+  test gate, both sites, the browser legs and the Linux new-user job.
+- `ci.yml` is unchanged. Its jobs, the new-user ones among them, keep running
+  as automated tests. This document no longer makes any of them a release
+  rule.
+
+Everything below is kept as reference: what each script in
+`scripts/release-gate/` does, and the rules this document held for 1.5.0
+through 1.5.3. None of it is a requirement now.
+
+What the repository holds for those releases:
+
+- `release-evidence/1.5.0/` holds a signed bundle in which every path then
+  required passes.
+- `release-evidence/1.5.1/` holds a signed bundle with `A-x86`, `A-arm` and
+  `C1-browser-webkit` of the required paths. `CHANGELOG.md` says the other
+  required paths were not rerun for 1.5.1 and that its publication used the
+  founder's new-user-evidence exception.
+- There is no bundle for 1.5.2 or 1.5.3. `CHANGELOG.md` says 1.5.2 was not
+  published, and that 1.5.3's publication used the same exception.
+
+## What the gate was for
+
+From 1.5.0 through 1.5.3 the rule was: no Axocoatl release is published until
+a machine that has never seen Axocoatl goes from the published install
+command to a first passing, signed run on every default path, following only
+the published copy, unless the logged override described below is used.
+Every live run before 1.5 reused a machine that was already set up: a running
+Podman machine, Ollama with models already pulled, a `/usr/local/bin` the
+founder can write to, and `~/.local/bin` already on `PATH`. The gate was
+written so that could not happen again.
 
 The gate has four tiers. Tier A runs in CI on every pull request and again in
 the release workflow. Tier B runs in CI on macOS. Tiers C and D are live runs
 that a person starts on real machines; their results are committed as a
-signed evidence bundle. `release.yml` refuses to publish without that bundle.
+signed evidence bundle. Through 1.5.3, `release.yml` refused to publish
+without that bundle unless the override was used. With no path listed, it
+refuses with or without one.
 
 ## Required paths
 
-`release.yml` reads this list. Each path is one file of evidence in the
-bundle, and each must say `pass: true`.
+`release.yml` reads the list between the two markers below. Since 2026-12-10
+it holds no path, and the evidence check refuses a release while it holds
+none. A path listed there is one file of evidence in the bundle, and it must
+say `pass: true`.
 
 <!-- release-gate:required-paths:start -->
+No path is required. Every required path was withdrawn on 2026-12-10.
+<!-- release-gate:required-paths:end -->
+
+### Paths required from 1.5.0 through 1.5.3 (reference)
+
+This is the list as it stood between the markers at the 1.5.0, 1.5.1, 1.5.2
+and 1.5.3 tags, unchanged. It is outside the markers, so nothing reads it.
+
 - `A-x86`: Tier A, CI, ubuntu-24.04 (x86_64), `scripts/release-gate/newuser-linux.sh`
 - `A-arm`: Tier A, CI, ubuntu-24.04-arm (aarch64), the same script
 - `C1-local`: Tier C, the gate Mac from zero, local models through Ollama
@@ -39,18 +86,23 @@ bundle, and each must say `pass: true`.
   models, the Always-On Service (`newuser-linux.sh --live`)
 - `C2-local` (when the public copy names 16 GB): Tier C on a 16 GB Apple-silicon Mac
 - `C2-openrouter` (when the public copy names 16 GB): the same Mac, OpenRouter reviewer
-<!-- release-gate:required-paths:end -->
 
-The C2 paths are required as soon as `README.md`, `llms.txt`,
-`docs/CLAIMS.md`, the marketing site or the docs site name 16 GB anywhere
-(the checker prints each `file:line`). Any mention counts, including "not
-tested on 16 GB": describe a memory floor without naming 16 GB, or record C2.
+The C2 paths were required as soon as `README.md`, `llms.txt`,
+`docs/CLAIMS.md`, the marketing site or the docs site named 16 GB anywhere
+(the checker printed each `file:line`). Any mention counted, including "not
+tested on 16 GB". The checker makes that scan only after it has read a list
+that names a path, so it does not run now.
 
 A bundle may hold other paths too (the Ubuntu 22.04 refusal leg, Tier B,
 `C1-workbench-chromium`). They are reported, and a failing one is a
 warning, not a refusal.
 
 ## Required steps
+
+Reference since 2026-12-10. No path is required, so the evidence check stops
+at the list above, which holds none, and does not read this one. The gate
+scripts still record these steps, and `evidence.test.mjs` still fails when a
+name here is not in the script that records its path.
 
 The Mac runner retains a failed onboarding command as a failure and stops the
 dependent path before its runs or PR actions. It does not record completed live
@@ -240,6 +292,10 @@ step of its path.
 
 ## How the release workflow enforces it
 
+Reference since 2026-12-10. `release.yml` is unchanged, so the three jobs
+below still run. With no path listed, the evidence check in 1 and 3 refuses
+every release unless the override is used (see "Status" at the top).
+
 `release.yml` (on a `v*` tag) adds three things to the existing gates:
 
 1. **Release gate — new-user evidence** runs first, next to the product test
@@ -257,6 +313,11 @@ step of its path.
 
 `check-evidence.mjs` passes only when all of this holds:
 
+- The required-paths block lists at least one path that applies. With none
+  listed, the state since 2026-12-10, it refuses whatever the bundle holds
+  and says that no rules are in force. It refuses the same way when every
+  path listed is one required only when the public copy names 16 GB and the
+  copy does not name it.
 - `.axocoatl/gate-keys` lists at least one key (lines as
   `axocoatl receipt key` prints them; `#` comments allowed).
 - A bundle `release-evidence/<version>/<commit>/` exists whose `<commit>` is
@@ -313,9 +374,10 @@ gh workflow run release.yml --ref v1.5.0 \
   missing path to the job summary, and GitHub keeps the input on the run page.
 - Only the evidence check is overridden. Tier A in the release workflow still
   runs and must pass.
-- It is for the founder only, and only when a live tier cannot run for a
-  reason outside the product (for example, a broken gate machine). Say in the
-  release notes which paths were not run.
+- It is for the founder only. Through 1.5.3 it was meant for a live tier
+  that could not run for a reason outside the product (for example, a broken
+  gate machine), with the release notes naming the paths not run. While no
+  path is listed, it is the only way past the evidence check.
 
 ## Evidence
 
@@ -359,10 +421,10 @@ The signing key lives in the gate account's own signing data root,
 `~/.axocoatl-gate-signer` (`--signer DIR` or `GATE_SIGNER_DIR` to move it),
 apart from Axocoatl's data. `reset-mac-account.sh` removes Axocoatl's data
 before every run (with the product's own receipt key in it) and never touches
-the signer, so the key listed in `.axocoatl/gate-keys` is the one that signs
-every release. `collect-evidence.sh` always names that data root itself
-(`AXOCOATL_DATA_DIR` and `--config`), so neither the product's data root nor
-a developer's `AXOCOATL_DATA_DIR` is ever used to sign.
+the signer, so one key, the one listed in `.axocoatl/gate-keys`, signed both
+the 1.5.0 and the 1.5.1 bundle. `collect-evidence.sh` always names that data
+root itself (`AXOCOATL_DATA_DIR` and `--config`), so neither the product's
+data root nor a developer's `AXOCOATL_DATA_DIR` is ever used to sign.
 
 ### Collecting
 
@@ -384,12 +446,16 @@ a developer's `AXOCOATL_DATA_DIR` is ever used to sign.
 - It writes the manifest, signs it and decides as the release will
   (`evidence.mjs verify-bundle --required docs/RELEASE_GATE.md`): the bundle
   must verify and every required path must pass; another failing path is a
-  warning.
+  warning. While that file lists no path, the check ends in an error instead.
 - It always compares each path's wall time and download with the previous
   release's (REGRESSION above 20%) and prints the next steps. It exits 1 only
-  when the release would refuse the bundle.
+  when the release would refuse the bundle. While no path is listed, that is
+  every signed bundle.
 
 ## Tier A: CI, every pull request and every release
+
+Reference since 2026-12-10: `A-x86` and `A-arm` are no longer required paths.
+The two jobs named below are unchanged and still run.
 
 `scripts/release-gate/newuser-linux.sh --tarball DIST/axocoatl-vX.Y.Z-<target>.tar.gz`
 on a GitHub-hosted runner (ubuntu-24.04 and ubuntu-24.04-arm; job
@@ -512,7 +578,8 @@ Supporting checks, run in CI's workflow-contracts job:
     a missing record and an unknown starting commit fail
     (`record-answers.test.mjs` covers the reader);
   - the operator's answers in `answers.txt`, and the onboarding logs kept;
-  - what `newuser-mac.sh` runs: every required C1 path by default, the
+  - what `newuser-mac.sh` runs: every new-user C1 path by default (the
+    names are fixed in the test while this document lists none), the
     Source Control question (Last turn N of at least 1, and the Safari
     driver decides the same), the flushed transcripts, the driver's usage,
     and the docs' strict verify-receipt workflow;
@@ -520,7 +587,10 @@ Supporting checks, run in CI's workflow-contracts job:
   - `collect-evidence.sh`: a key made with `--init-signer`, kept through a
     simulated reset, signs a bundle that `check-evidence.mjs` then passes;
     CI runs that are not the canonical push run are refused, and
-    credential-shaped content is refused.
+    credential-shaped content is refused. That case runs against a copy of
+    this document with paths listed between the markers. With this document
+    as it is, the same check must refuse, and pass only with the listed
+    login's override.
 
   It also runs `newuser-linux.sh` end to end with `GATE_SIMULATION=1`,
   against a stand-in `axocoatl` (`scripts/release-gate/testdata/fake-axocoatl.mjs`,
@@ -571,7 +641,8 @@ helpers are accounted for explicitly rather than reported as automatic passes:
   rule covers every ignored test in `axocoatl-llm-ollama`, whose selection is
   exact, regardless of its annotation; crate-level membership is insufficient.
   The exclusions name E2B tests (no
-  project account), OpenRouter tests (paid live release paths), child helpers
+  project account), OpenRouter tests (they need OpenRouter credit and a
+  key), child helpers
   invoked by their parent tests or a private released-binary probe, and the
   manual timeout diagnostics below. A helper's standalone early return is
   not counted as live coverage.
@@ -722,6 +793,11 @@ required path.
 
 ## Tier C: a real Mac, every release, with a person present
 
+Reference since 2026-12-10: no Tier C path is required.
+`release-evidence/1.5.0/` holds every C1 path of the reference list,
+`release-evidence/1.5.1/` holds `C1-browser-webkit` alone of them, and no
+bundle holds a C2 path.
+
 Machines:
 
 - **C1**: an Apple-silicon Mac account that starts without Axocoatl, its
@@ -737,7 +813,8 @@ Machines:
   back them up and agree it with him first. A second account on a Mac
   whose Homebrew another account owns cannot serve: Homebrew's Podman and
   Ollama are shared by every account, so it never starts without them.
-- **C2**: a 16 GB Apple-silicon Mac. Required only when the copy names 16 GB.
+- **C2**: a 16 GB Apple-silicon Mac. It was required only when the copy named
+  16 GB.
 
 Never use a fresh `HOME` in an account that keeps its Podman and Ollama as
 evidence: the Homebrew Ollama service reads that account's real
@@ -766,7 +843,8 @@ Once per gate account (most of it persists):
    (`/usr/local/bin`) would shadow the gate account's own install, so the
    gate records a failure until it is moved aside for the run.
 
-Each release, the reset removes Axocoatl's data, and with it the sign-ins.
+Before each gate run, the reset removes Axocoatl's data, and with it the
+sign-ins.
 The person signs in again in the browser when onboarding asks: Claude
 (the sign-in `axocoatl connect claude-code` runs), ChatGPT (`axocoatl
 connect codex`) and OpenRouter (onboarding's own browser sign-in, the one
@@ -1015,7 +1093,8 @@ account; any account of the gate Mac with Node 22 will do.
   `AXO_BROWSER_ENGINE=webkit`, Playwright's
   WebKit (measured with 26.4 and 27.2) accepts `Domain=localhost` cookies from
   a top-level page as Safari on macOS is expected to; the workbench path's
-  Safari steps above check it in Safari itself on every release. So there
+  Safari steps above check it in Safari itself, and the 1.5.0 bundle holds
+  such a run. So there
   the daemon refuses a Preview page that would run
   top-level and the workbench keeps every Preview embedded, and
   the "Preview browser contract" journey asserts that Open full preview has
@@ -1128,15 +1207,18 @@ Pass: every required path exits 0 and every receipt verifies; no command
 copied from the site fails; doctor ends ready; time to first success and the
 total download are recorded and compared with the previous release.
 
-Expected cost per release: about 90 to 150 minutes, mostly unattended; the
+Expected cost per gate run: about 90 to 150 minutes, mostly unattended; the
 model download dominates unless models are cached.
 
 ## Tier D: Linux and Windows VMs, every release
 
-- **D1, Ubuntu 24.04 (blocking).** A new Lima VM on the gate Mac, or a
-  cloud VM, with a new user made by `adduser` for the gate, logged in over
-  SSH. A VM where Podman is already installed cannot show onboarding's apt
-  install: use a new one each release.
+Reference since 2026-12-10: no Tier D path is required.
+`release-evidence/1.5.0/` holds `D1`; no bundle holds D2 to D5.
+
+- **D1, Ubuntu 24.04 (a required path through 1.5.3).** A new Lima VM on the
+  gate Mac, or a cloud VM, with a new user made by `adduser` for the gate,
+  logged in over SSH. A VM where Podman is already installed cannot show onboarding's apt
+  install: use a new one for each run.
   - The VM must not be plain: `limactl create --plain` turns off Lima's port
     forwarding, and OpenRouter's browser sign-in calls back to a loopback
     port in the VM (`http://127.0.0.1:<port>/callback`, a port the system
@@ -1247,20 +1329,23 @@ model download dominates unless models are cached.
 
 ## Restating what was verified
 
+Reference since 2026-12-10: this was the rule for the public text through
+1.5.3. No rule for it is in force now.
+
 The public statements about the release gate are the CHANGELOG's Verified
 section and its other entries, `README.md`, `llms.txt`, `docs/CLAIMS.md`,
 the marketing home, install and changelog pages, and the docs' install,
-onboarding, security and Fix/QA/Audit pages. Each of their sentences about
-what the gate verifies says, in the present tense, what one of the required
-steps above requires (see "Required steps"), and nothing those steps do not
-check: the evidence check refuses a bundle without them, so the text cannot
-outrun the runs, and it holds before and after them with no pending marker.
-What no step checks is not named: the machine and its memory, the account,
-the Linux release and architecture, and the models onboarding chose. The
-text says that the evidence records them, and who answered each question
-(the person, or `safari-workbench.mjs`). A step added later (for example
-that the Mac has 48 GB of memory or more, or which models onboarding
-configured) lets the text name what it checks.
+onboarding, security and Fix/QA/Audit pages. The rule was that each of their
+sentences about what the gate verifies says, in the present tense, what one
+of the required steps above requires (see "Required steps"), and nothing
+those steps do not check: the evidence check refused a bundle without them,
+so the text could not outrun the runs, and it held before and after them
+with no pending marker. What no step checks was not to be named: the machine
+and its memory, the account, the Linux release and architecture, and the
+models onboarding chose. The text was to say that the evidence records them,
+and who answered each question (the person, or `safari-workbench.mjs`). A
+step added later (for example that the Mac has 48 GB of memory or more, or
+which models onboarding configured) would let the text name what it checks.
 
 A place may still hold a pending marker (the string `pendingMarker` names
 in `sites/marketing/scripts/validate.mjs`) while its text is being written.
@@ -1279,10 +1364,10 @@ tagging with:
 
 The evidence check accepts a bundle only for the tagged commit, or an
 ancestor that differs from it in evidence files alone (see above), so text
-changed after the live runs needs the runs again on the new commit. Write
-the text, with no marker left, in the candidate commit before Tier C and D1
-run on it; if a run fails or shows something else, correct the text and run
-again on the corrected commit.
+changed after the live runs needs the runs again on the new commit. The rule
+through 1.5.3 was to write the text, with no marker left, in the candidate
+commit before Tier C and D1 ran on it, and, if a run failed or showed
+something else, to correct the text and run again on the corrected commit.
 
 ## Keeping the gate honest
 
@@ -1291,9 +1376,10 @@ again on the corrected commit.
   `test-fixtures.sh` fail otherwise.
 - Adding a required path means a line in the block above; the checker reads
   it from the tagged commit, so a path cannot be dropped without a reviewed
-  change to this file. The same holds for a required step, and a step
-  renamed in a gate script without its line in "Required steps" fails
-  `evidence.test.mjs`.
+  change to this file. The withdrawal of 2026-12-10 is such a change, and a
+  block that lists no path, or none that applies, is refused, not passed.
+  The same holds for a required step, and a step renamed in a gate script
+  without its line in "Required steps" fails `evidence.test.mjs`.
 - A new gate key is a reviewed change to `.axocoatl/gate-keys`. Remove a key
   when its account or machine is retired; old bundles stay verifiable only
   while their key is listed.

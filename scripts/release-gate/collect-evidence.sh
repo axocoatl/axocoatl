@@ -32,7 +32,8 @@
 #                   this one)
 # Exit: 0 when the signed bundle verifies and every required path passes
 # (with --no-sign: when it was assembled), 1 otherwise; the bundle is still
-# written, and what the release lacks is printed.
+# written, and what the release lacks is printed. While docs/RELEASE_GATE.md
+# lists no required path, a signed collect exits 1.
 # The node -e programs read their values from process.argv.
 # shellcheck disable=SC2016
 set -euo pipefail

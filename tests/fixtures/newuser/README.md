@@ -26,7 +26,7 @@ when the total is a multiple of the page size. That is the task the README's
 verbatim. Each fixture's README states the bug, the expected fix and how
 many tests pass after it. The last seven run only in Tier A (`"tiers"` in
 `fixtures.json`), CI's runs against the scripted model server, so each
-release gate installs their dependencies through the real registries
+CI run installs their dependencies through the real registries
 without adding live model runs; the others run in every tier.
 
 `node-plain` is onboarding's first-run sample, made by the onboarding work.

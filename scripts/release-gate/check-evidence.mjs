@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // The release workflow's new-user gate: refuse to publish a version unless
 // a signed evidence bundle for the tagged commit passes every required path
-// that docs/RELEASE_GATE.md lists. The only way past a failing gate is a
-// manual workflow_dispatch run, started by a login listed in
+// that docs/RELEASE_GATE.md lists. A document that lists no required path,
+// or none that applies, is refused as well. The only way past a failing
+// gate is a manual workflow_dispatch run, started by a login listed in
 // .axocoatl/gate-override-actors, in which the override phrase is typed;
 // that run is logged as a warning and in the job summary.
 //

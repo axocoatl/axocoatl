@@ -730,9 +730,8 @@ What `egress` does not do:
   Podman's default seccomp profile; and on macOS the Podman VM mounts your home
   directory.
 
-- What the 1.5.0 release gate requires to pass end to end on the release commit (the
-  release workflow publishes nothing until its signed evidence holds every required
-  path, short of a logged override by a listed maintainer): a Mac on Apple silicon
+- What the 1.5.0 release gate required to pass end to end on the release commit (its
+  signed evidence holds every path it required): a Mac on Apple silicon
   with rootless Podman that onboarding installs with Homebrew, and Linux with rootless
   Podman that onboarding installs with apt (the gate's instructions use a new Ubuntu
   24.04 VM); in CI, Ubuntu 24.04 on x86_64 and arm64 against a scripted model server.
