@@ -64,6 +64,7 @@ fn recorded(class: &str) -> Option<FailureClass> {
             FailureClass::RuntimeLimit
         }
         "stopped" | "cancelled" | "interrupted" => FailureClass::Stopped,
+        "writer_unresponsive" => FailureClass::WriterUnresponsive,
         "other" => FailureClass::Other,
         _ => return None,
     })
@@ -213,6 +214,7 @@ mod tests {
             ("runtime_limit", FailureClass::RuntimeLimit),
             ("stopped", FailureClass::Stopped),
             ("interrupted", FailureClass::Stopped),
+            ("writer_unresponsive", FailureClass::WriterUnresponsive),
             ("other", FailureClass::Other),
         ] {
             assert_eq!(
@@ -300,6 +302,30 @@ mod tests {
                  it changed, so changes outside the paths this Agent may change (lib/) cannot \
                  be ruled out; any change is kept for review.",
                 FailureClass::Stopped,
+            ),
+            (
+                "Activation failed: LLM provider error: Streaming error: Axocoatl stopped the \
+                 program: the writer stopped responding: it made no model request for 15m \
+                 (run.writer_idle_timeout)",
+                FailureClass::WriterUnresponsive,
+            ),
+            (
+                "Activation failed: LLM provider error: claude-code returned a response that \
+                 was refused: Axocoatl stopped the program: the writer stopped responding: it \
+                 made no model request for 15m (run.writer_idle_timeout)",
+                FailureClass::WriterUnresponsive,
+            ),
+            // Another host stop of the program stays a provider failure, and
+            // the words alone, said by anything but the host, decide nothing.
+            (
+                "Activation failed: LLM provider error: Streaming error: Axocoatl stopped the \
+                 program: it reached the activation's time limit",
+                FailureClass::ProviderFailure,
+            ),
+            (
+                "Activation failed: LLM provider error: Streaming error: the program exited \
+                 with status 1: Axocoatl stopped the program: the writer stopped responding",
+                FailureClass::ProviderFailure,
             ),
             ("Activation failed: something new", FailureClass::Other),
             ("Stopped", FailureClass::Stopped),

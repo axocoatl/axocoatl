@@ -17,6 +17,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recordings and provenance as history, and bind the new clickable chapters to
   the recorded task, checks, review and receipt evidence.
 
+### Added
+- A run whose Claude Code or Codex writer stops responding now ends on its own
+  with its own result. Axocoatl watches the writer program's model requests on
+  the Session's route: when the program makes no request, and awaits no
+  response, for `run.writer_idle_timeout` (15 minutes by default; a duration
+  from `30s` to `24h`, or `off`), Axocoatl stops the program and what it
+  started. The run ends with the verdict `writer_unresponsive` and exit code 8,
+  with the reason first under `attention` and the writer listed as not covered
+  with the class `writer_unresponsive`; the Outcome, the JUnit file
+  (`<error type="writer_unresponsive">`), the record bundle and the signed
+  receipt carry the same. A slow model response never counts as idle, since a
+  request still awaiting its response is progress, and required checks and the
+  review run after the program has ended, outside the limit. Before this, only
+  the activation's wall clock (60 minutes in the built-in loadouts) or a person
+  ended such a run: in a 1.5.0 release run the Claude Code writer made its last
+  model request about two minutes in and then sat, with a command of its own
+  still alive, until the operator cancelled the run 586 seconds after the
+  writer started. The writer program's own input was already the prompt
+  followed by end of input, and that is unchanged. An Outcome or receipt with
+  the new verdict needs this version or later to read.
+
 ## [1.5.3] - 2026-10-29
 
 ### Release process

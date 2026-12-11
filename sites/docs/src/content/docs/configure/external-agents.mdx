@@ -235,6 +235,54 @@ the writer's 200 invocations, and the host stops it when they run out; its cost,
 from the tokens it reports at its model's price, settles against the $10. These numbers
 are a starting point, not a measurement. To change them, write your own loadout.
 
+### A writer that stops responding
+
+A run ends on its own when its writer's program stops responding. Axocoatl watches the
+program's model requests on the Session's route, which it already counts against the
+writer's invocations. When the program makes no model request, and none is waiting for
+its response, for `run.writer_idle_timeout`, Axocoatl stops the program and every process
+it started. The run then ends with the verdict `writer_unresponsive` and
+[exit code 8](/reference/run/#exit-codes), not as an ordinary failure. These are the
+summary's lines about it:
+
+```text
+Verdict: writer_unresponsive (exit 8)
+Needs attention: The writer stopped responding: Axocoatl stopped writer after it made no model request for the configured time
+Not covered:
+  writer: writer_unresponsive: Activation failed: LLM provider error: Streaming error: Axocoatl stopped the program: the writer stopped responding: its program made no model request, and awaited no response, for 15m (run.writer_idle_timeout), after 8 model requests
+```
+
+This limit is new after 1.5.3. Axocoatl 1.5.3 and earlier stop such a writer only at the
+activation's wall clock, and refuse `run.writer_idle_timeout` as an unknown key.
+
+The same verdict, exit code and reasons are in the Outcome, the JUnit file, the record
+bundle and the signed receipt. The writer's change is not accepted; what it left in the
+repository stays there for you to review, and the host does not run the writer again by
+itself.
+
+What counts as progress is a model request: every message and tool call the program
+makes comes from a model response and is followed by a model request. A slow model
+response does not count against the limit, since a request that is still waiting for its
+response is progress for as long as it waits. A command the program runs itself makes no
+request while it runs, so the limit has to be longer than the longest such command. The
+default is 15 minutes. Claude Code's documented defaults give a command it runs 2
+minutes, and at most 10 when the model asks for longer, so the default leaves room for
+its longest command. The required checks and the review run after the program has ended,
+with their own timeouts, and are never under this limit.
+
+The program's own input is not something it can wait on: it reads the prompt, and then
+its input ends. A command the program starts gets whatever input the program gives it,
+which Axocoatl does not control; a command that waits there for input that never comes
+is what this limit ends.
+
+To change the limit, set it in your configuration and restart the daemon:
+
+{/* copy-paste: excerpt */}
+```yaml
+run:
+  writer_idle_timeout: 30m   # a duration from 30s to 24h, or off
+```
+
 ## Build the image
 
 ```sh
@@ -929,7 +977,7 @@ warning `external_model_not_pinned`, which also says whether its cost will be kn
 | What it can reach | Enforced: only the route to its model API and the hosts the loadout and your configuration allow. |
 | What its model provider reaches for it | Enforced for what a request body asks: the route refuses a model request that offers a tool the provider runs, names an MCP server, turns on a provider's web search or plugins, or asks the provider to fetch content from a URL ([the full list](/configure/credentials/#requests-to-model-apis)). Not seen: settings stored with your provider account. The provider receives everything a request sends. |
 | Its credential | Enforced: added on your computer; the container holds a placeholder. A token the API returns in a response body would reach the container, as on any route. A ChatGPT sign-in is refreshed by the daemon, on your computer; the container never holds its refresh token. |
-| Its time | Enforced: the activation's wall-clock timeout, and the run's wall clock. |
+| Its time | Enforced: the activation's wall-clock timeout, the run's wall clock, and [`run.writer_idle_timeout`](#a-writer-that-stops-responding), which stops a program that makes no model request for that long. |
 | Its spend | Bounded, not per call. The activation reserves what its grant still allows before the program starts: all of its tokens and, when its cost will be known, all of its cost. Each request on the route counts against the grant's invocations, and the host stops the program when they run out. Claude Code also gets its own spending stop, `--max-budget-usd`, at what the grant still allows. The program's own usage report settles the reservation; without one, usage is marked incomplete and the reservation stays charged. How the cost is known is in [What a run costs](#what-a-run-costs). |
 | Its tool calls | Recorded, not admitted. The program's own tool calls are evidence in the record; Axocoatl does not approve or refuse them one by one. They run as the writer user inside the container, like a writer's `bash`. |
 

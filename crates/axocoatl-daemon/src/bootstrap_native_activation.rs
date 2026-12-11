@@ -168,12 +168,21 @@ impl AxocoatlDaemon {
             .map_err(native_error)?;
         // External definitions run their program; all others stay native.
         // A program that reports no cost is priced at the configuration's
-        // `pricing` entry for its model before the pinned list price.
+        // `pricing` entry for its model before the pinned list price, and
+        // one that makes no model request for `run.writer_idle_timeout` is
+        // stopped as not responding (the value was checked when the
+        // configuration loaded).
+        let idle_limit = axocoatl_config::run_defaults::writer_idle_timeout_secs(&self.config.run)
+            .map_err(|reason| {
+                native_error(format!("run.writer_idle_timeout cannot be used: {reason}"))
+            })?
+            .map(std::time::Duration::from_secs);
         Ok(controller.external_activation_factory(
             native,
             self.counter.clone(),
             crate::session_dispatch::ExternalSettings {
                 pricing: Arc::new(self.config.pricing.clone()),
+                idle_limit,
                 ..Default::default()
             },
         ))

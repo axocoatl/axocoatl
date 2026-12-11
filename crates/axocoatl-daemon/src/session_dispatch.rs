@@ -136,7 +136,7 @@ mod native;
 mod external_port;
 pub(crate) use external_port::ExternalSettings;
 #[cfg(test)]
-pub(crate) use external_port::RouteRequestSource;
+pub(crate) use external_port::{stall_reason, RouteRequestSource, DEFAULT_IDLE_LIMIT};
 #[cfg(test)]
 pub(crate) use native::{connect_retained_profile, use_openrouter_stand_in};
 pub(crate) use native::{

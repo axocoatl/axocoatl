@@ -19,6 +19,11 @@
 //!   hardening applies to every supervised process), with the egress
 //!   credential of this activation, on the repository's execution lease,
 //!   while the call's reservation is open.
+//! - A program that stops responding is stopped ([`StallWatch`]): its
+//!   stdin already ends after the prompt (the supervisor closes it), and
+//!   one that makes no model request through the Session's route, with none
+//!   awaiting its response, for `run.writer_idle_timeout` ends its
+//!   activation with a reason of its own.
 
 use super::*;
 use crate::external_agent::{self as external, ExternalActivationResult, ExternalItem};
@@ -32,10 +37,11 @@ use axocoatl_llm::{
     ChatRequest, ChatResponse, FinishReason, LlmProvider, ProviderCapabilities, ProviderError,
     ProviderExecutionBounds, StreamEvent,
 };
+use axocoatl_session::execution_content::{HOST_STOPPED_PROGRAM, WRITER_STOPPED_RESPONDING};
 use axocoatl_session::network_record::{Decision as RecordDecision, NetworkEvent};
 use axocoatl_token::TokenCounter;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_stream::Stream;
 
 /// The most bytes of one model call's streamed response (the Session
@@ -45,6 +51,11 @@ const RESPONSE_BYTES: usize = 1024 * 1024;
 const STDERR_BYTES: usize = 64 * 1024;
 /// How often a running program's route requests are counted.
 pub(crate) const DEFAULT_METER_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a program may go without a model request before it is stopped
+/// as not responding, unless the configuration's `run.writer_idle_timeout`
+/// says otherwise.
+pub(crate) const DEFAULT_IDLE_LIMIT: Duration =
+    Duration::from_secs(axocoatl_config::run_defaults::DEFAULT_WRITER_IDLE_TIMEOUT_SECS);
 
 /// Network record events, by sequence number, for counting a run's route
 /// requests. The Session's own record in production; a test may supply
@@ -70,6 +81,88 @@ pub(crate) struct RouteMeter {
     /// The credential each allowed request added, until its response.
     credentials: HashMap<(String, u64), String>,
     rejected: Option<String>,
+    /// The allowed requests whose response has not ended.
+    in_flight: HashSet<(String, u64)>,
+    /// The allowed requests whose response ended.
+    answered: u64,
+}
+
+/// A program's model traffic so far, as its route record shows it: what
+/// [`StallWatch`] takes for progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RouteProgress {
+    /// Allowed route requests made.
+    pub(crate) requests: u64,
+    /// Of those, the ones whose response ended.
+    pub(crate) answered: u64,
+    /// Of those, the ones still awaiting the end of their response.
+    pub(crate) in_flight: usize,
+}
+
+/// Decides when an external program has stopped responding.
+///
+/// Progress is the program's model traffic through the Session's route: an
+/// allowed request, the end of a response to one, or a request still
+/// awaiting the end of its response. Every message and tool call a pinned
+/// program makes comes from a model response and is followed by a model
+/// request, so a program that is working makes one sooner or later; its
+/// printed output reaches the host only when it ends, so it cannot be the
+/// signal. A slow model response is a request in flight, which counts for
+/// as long as it lasts. A command the program itself runs (its own tool
+/// call) makes no request while it runs, so the limit must be longer than
+/// the longest such command: the default is above Claude Code's own ceiling
+/// for one tool call. The host's required checks run after the program has
+/// ended and are never under this watch.
+pub(crate) struct StallWatch {
+    limit: Option<Duration>,
+    seen: RouteProgress,
+    since: Instant,
+}
+
+impl StallWatch {
+    /// A watch that starts counting at `now`; `None` never stops a program.
+    pub(crate) fn new(limit: Option<Duration>, now: Instant) -> Self {
+        Self {
+            limit,
+            seen: RouteProgress::default(),
+            since: now,
+        }
+    }
+
+    /// The limit, once `progress` has stood still, with nothing in flight,
+    /// for that long as of `now`.
+    pub(crate) fn observe(&mut self, progress: RouteProgress, now: Instant) -> Option<Duration> {
+        let limit = self.limit?;
+        if progress != self.seen || progress.in_flight > 0 {
+            self.seen = progress;
+            self.since = now;
+            return None;
+        }
+        (now.saturating_duration_since(self.since) >= limit).then_some(limit)
+    }
+}
+
+/// A duration as a reason states it: `15m`, `2m 30s`, `45s`, `500ms`.
+fn duration_words(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match (secs / 60, secs % 60, duration.subsec_millis()) {
+        (0, 0, millis) => format!("{millis}ms"),
+        (0, secs, _) => format!("{secs}s"),
+        (minutes, 0, _) => format!("{minutes}m"),
+        (minutes, secs, _) => format!("{minutes}m {secs}s"),
+    }
+}
+
+/// Why the host stopped a program that made no model request for `limit`:
+/// it begins with [`WRITER_STOPPED_RESPONDING`], which the activation's
+/// failure class, the run's verdict and its exit code are decided from.
+pub(crate) fn stall_reason(limit: Duration, requests: u64) -> String {
+    format!(
+        "{WRITER_STOPPED_RESPONDING}: its program made no model request, and awaited no \
+         response, for {} (run.writer_idle_timeout), after {requests} model request{}",
+        duration_words(limit),
+        if requests == 1 { "" } else { "s" }
+    )
 }
 
 /// What a run's route record showed.
@@ -92,6 +185,17 @@ impl RouteMeter {
             allowed: 0,
             credentials: HashMap::new(),
             rejected: None,
+            in_flight: HashSet::new(),
+            answered: 0,
+        }
+    }
+
+    /// The credential's model traffic, as of the last poll.
+    pub(crate) fn progress(&self) -> RouteProgress {
+        RouteProgress {
+            requests: self.allowed,
+            answered: self.answered,
+            in_flight: self.in_flight.len(),
         }
     }
 
@@ -127,6 +231,7 @@ impl RouteMeter {
                         ..
                     } if self.connections.contains(&conn) => {
                         self.allowed = self.allowed.saturating_add(1);
+                        self.in_flight.insert((conn.clone(), seq_in_conn));
                         if let Some(name) = credential {
                             self.credentials.insert((conn, seq_in_conn), name);
                         }
@@ -137,10 +242,18 @@ impl RouteMeter {
                         status,
                         ..
                     } => {
-                        let added = self.credentials.remove(&(conn, seq_in_conn));
+                        let key = (conn, seq_in_conn);
+                        if self.in_flight.remove(&key) {
+                            self.answered = self.answered.saturating_add(1);
+                        }
+                        let added = self.credentials.remove(&key);
                         if status == 401 && self.rejected.is_none() {
                             self.rejected = added;
                         }
+                    }
+                    // A closed connection awaits no response.
+                    NetworkEvent::Close { conn, .. } => {
+                        self.in_flight.retain(|(open, _)| *open != conn);
                     }
                     _ => {}
                 }
@@ -184,6 +297,10 @@ pub(crate) struct ExternalSettings {
     /// Where route requests are counted; `None` reads the Session's record.
     pub(crate) source: Option<Arc<dyn RouteRequestSource>>,
     pub(crate) meter_interval: Duration,
+    /// How long a program may go without a model request before it is
+    /// stopped as not responding ([`StallWatch`]); `None` never stops one.
+    /// The configuration's `run.writer_idle_timeout`.
+    pub(crate) idle_limit: Option<Duration>,
     /// The configuration's `pricing`, by exact model name: a program that
     /// reports no cost is priced at its model's entry here before the pinned
     /// list price (`external_agent::models::computed_price`).
@@ -198,6 +315,7 @@ impl Default for ExternalSettings {
         Self {
             source: None,
             meter_interval: DEFAULT_METER_INTERVAL,
+            idle_limit: Some(DEFAULT_IDLE_LIMIT),
             pricing: Arc::default(),
             #[cfg(test)]
             adjust_argv: None,
@@ -581,7 +699,7 @@ pub(crate) fn run_events(
         }
     }
     let failure = if let Some(reason) = stopped {
-        Some(format!("Axocoatl stopped the program: {reason}"))
+        Some(format!("{HOST_STOPPED_PROGRAM}{reason}"))
     } else if let Some(overrun) = overrun {
         Some(overrun)
     } else if !result.succeeded() {
@@ -887,7 +1005,7 @@ impl SessionDispatchController {
         result.exit_code = run.exit_code();
         if let Some(reason) = &run.stopped {
             result.items.push(ExternalItem::Error {
-                message: format!("Axocoatl stopped the program: {reason}"),
+                message: format!("{HOST_STOPPED_PROGRAM}{reason}"),
             });
         }
         Ok(ExternalOutcome {
@@ -904,7 +1022,10 @@ impl SessionDispatchController {
     /// egress credential, while its admitted model call is open. Counts the
     /// credential's allowed route requests and stops the program when they
     /// reach the invocations the grant still allows, at the activation's
-    /// wall clock (its grant's expiry), or when the activation is stopped.
+    /// wall clock (its grant's expiry), when the activation is stopped, or
+    /// when it has stopped responding ([`StallWatch`]). Its stdin is the
+    /// prompt and then the end of input: the supervisor closes the pipe once
+    /// the prompt is delivered, so the program never waits on it.
     pub(crate) async fn run_external_program(
         &self,
         activation: &ActivationRef,
@@ -1056,6 +1177,9 @@ impl SessionDispatchController {
         });
         let mut meter = RouteMeter::new(source, token);
         let mut stopped = None;
+        // From its dispatch: a program that never makes a request is one
+        // that has stopped responding too.
+        let mut watch = StallWatch::new(settings.idle_limit, Instant::now());
         let mut ticker = tokio::time::interval(settings.meter_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let execution = loop {
@@ -1074,7 +1198,15 @@ impl SessionDispatchController {
                             ));
                             cancellation.cancel();
                         }
-                        Ok(_) => {}
+                        Ok(requests) => {
+                            if let Some(limit) = watch
+                                .observe(meter.progress(), Instant::now())
+                                .filter(|_| stopped.is_none())
+                            {
+                                stopped = Some(stall_reason(limit, requests));
+                                cancellation.cancel();
+                            }
+                        }
                         Err(failure) if stopped.is_none() => {
                             // Unmetered requests cannot run on.
                             stopped = Some(format!("its model requests could not be counted: {failure}"));
@@ -1332,6 +1464,202 @@ mod tests {
             "",
         );
         assert_eq!(kinds(&events).last().unwrap(), "done");
+    }
+
+    fn close(conn: &str) -> NetworkEvent {
+        serde_json::from_value(serde_json::json!({
+            "kind": "close", "conn": conn, "up": 10, "down": 20, "ms": 30, "outcome": "closed"
+        }))
+        .unwrap()
+    }
+
+    /// The meter's progress is the credential's own model traffic: each
+    /// allowed request, each response that ended, and what is still in
+    /// flight. A refused request, another credential's traffic and a closed
+    /// connection's unanswered request are none of it.
+    #[test]
+    fn the_meter_reports_requests_answered_and_in_flight() {
+        let events = Arc::new(Events(Mutex::new(vec![
+            open("g1:1", "mine"),
+            open("g1:2", "other"),
+        ])));
+        let mut meter = RouteMeter::new(events.clone(), "mine");
+        meter.poll().unwrap();
+        assert_eq!(meter.progress(), RouteProgress::default());
+        let push = |event| events.0.lock().unwrap().push(event);
+        push(credentialed("g1:1", 1, "claude-code-oauth"));
+        push(credentialed("g1:2", 1, "someone-else"));
+        push(request("g1:1", "deny"));
+        meter.poll().unwrap();
+        assert_eq!(
+            meter.progress(),
+            RouteProgress {
+                requests: 1,
+                answered: 0,
+                in_flight: 1
+            }
+        );
+        // Another credential's response answers nothing of this one's.
+        push(response("g1:2", 1, 200));
+        meter.poll().unwrap();
+        assert_eq!(meter.progress().in_flight, 1);
+        push(response("g1:1", 1, 200));
+        push(credentialed("g1:1", 2, "claude-code-oauth"));
+        meter.poll().unwrap();
+        assert_eq!(
+            meter.progress(),
+            RouteProgress {
+                requests: 2,
+                answered: 1,
+                in_flight: 1
+            }
+        );
+        // The connection closed under the second request: nothing awaits it.
+        push(close("g1:1"));
+        meter.poll().unwrap();
+        assert_eq!(
+            meter.progress(),
+            RouteProgress {
+                requests: 2,
+                answered: 1,
+                in_flight: 0
+            }
+        );
+    }
+
+    /// The watch stops a program only after its model traffic has stood
+    /// still, with nothing in flight, for the whole limit: every new request
+    /// and every answered one starts the count again, a response that takes
+    /// longer than the limit (a slow model) never trips it, and with no
+    /// limit nothing ever does.
+    #[test]
+    fn the_watch_trips_only_after_the_limit_without_model_traffic() {
+        let limit = Duration::from_secs(900);
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let progress = |requests, answered, in_flight| RouteProgress {
+            requests,
+            answered,
+            in_flight,
+        };
+        // A program that never makes a request is stopped at the limit.
+        let mut watch = StallWatch::new(Some(limit), start);
+        assert_eq!(watch.observe(progress(0, 0, 0), at(899)), None);
+        assert_eq!(watch.observe(progress(0, 0, 0), at(900)), Some(limit));
+        // A live program: a request every ten minutes for an hour, each
+        // gap under the limit, is never stopped.
+        let mut watch = StallWatch::new(Some(limit), start);
+        for step in 1..=6_u64 {
+            assert_eq!(
+                watch.observe(progress(step - 1, step - 1, 0), at(step * 600 - 1)),
+                None,
+                "{step}"
+            );
+            assert_eq!(
+                watch.observe(progress(step, step, 0), at(step * 600)),
+                None,
+                "{step}"
+            );
+        }
+        // A slow model response: one request in flight for an hour.
+        let mut watch = StallWatch::new(Some(limit), start);
+        for minute in 0..60 {
+            assert_eq!(
+                watch.observe(progress(1, 0, 1), at(minute * 60)),
+                None,
+                "{minute}"
+            );
+        }
+        // Its end starts the count: the limit runs from the answer.
+        assert_eq!(watch.observe(progress(1, 1, 0), at(3600)), None);
+        assert_eq!(watch.observe(progress(1, 1, 0), at(3600 + 899)), None);
+        assert_eq!(
+            watch.observe(progress(1, 1, 0), at(3600 + 900)),
+            Some(limit)
+        );
+        // The 1.5.0 run: eight requests in its first 135 seconds, then none.
+        let mut watch = StallWatch::new(Some(limit), start);
+        assert_eq!(watch.observe(progress(8, 8, 0), at(135)), None);
+        assert_eq!(watch.observe(progress(8, 8, 0), at(586)), None);
+        assert_eq!(watch.observe(progress(8, 8, 0), at(135 + 899)), None);
+        assert_eq!(watch.observe(progress(8, 8, 0), at(135 + 900)), Some(limit));
+        // Off: never.
+        let mut watch = StallWatch::new(None, start);
+        assert_eq!(watch.observe(progress(0, 0, 0), at(86_400)), None);
+    }
+
+    /// A stall is its own failure: the activation's recorded line classifies
+    /// as `writer_unresponsive` (never a provider error the host would run
+    /// again), whether the program had reported its usage or not, and no
+    /// other host stop does.
+    #[test]
+    fn a_stalled_program_fails_as_an_unresponsive_writer() {
+        use axocoatl_session::execution_content::classify_activation_failure;
+        use axocoatl_session::failure_class::classify_failure_text;
+        use axocoatl_session::run_outcome::FailureClass;
+        let reason = stall_reason(DEFAULT_IDLE_LIMIT, 8);
+        assert_eq!(
+            reason,
+            "the writer stopped responding: its program made no model request, and awaited no \
+             response, for 15m (run.writer_idle_timeout), after 8 model requests"
+        );
+        assert!(stall_reason(Duration::from_secs(150), 1).contains("for 2m 30s"));
+        assert!(stall_reason(Duration::from_secs(150), 1).ends_with("after 1 model request"));
+        assert!(stall_reason(Duration::from_millis(500), 0).contains("for 500ms"));
+        assert!(stall_reason(Duration::from_secs(45), 0).contains("for 45s"));
+        let line = |events: Vec<std::result::Result<StreamEvent, ProviderError>>| {
+            let error = events.into_iter().last().unwrap().unwrap_err();
+            format!("Activation failed: LLM provider error: {error}")
+        };
+        // Killed before its result: no usage report.
+        let unreported = line(run_events(
+            AgentRuntime::ClaudeCode,
+            "m",
+            None,
+            &claude(None, None, 143),
+            &requests(8),
+            Some(&reason),
+            &bounds(1000, 0),
+            "",
+        ));
+        // Stopped after it printed its result and would not exit.
+        let reported = line(run_events(
+            AgentRuntime::ClaudeCode,
+            "m",
+            None,
+            &claude(Some("Done."), Some((10, 2, Some(5))), 0),
+            &requests(8),
+            Some(&reason),
+            &bounds(1000, 100),
+            "",
+        ));
+        assert!(reported.contains("returned a response that was refused"));
+        for text in [&unreported, &reported] {
+            assert!(text.contains("Axocoatl stopped the program: the writer stopped responding"));
+            let view = classify_activation_failure(text).unwrap();
+            assert_eq!(view.class, "writer_unresponsive", "{text}");
+            assert!(view.explanation.contains("run.writer_idle_timeout"));
+            assert_eq!(
+                classify_failure_text(text),
+                FailureClass::WriterUnresponsive
+            );
+            assert!(crate::provider_retry::transient_failure_of_text(text).is_none());
+        }
+        // The grant's request limit is another stop.
+        let other = line(run_events(
+            AgentRuntime::ClaudeCode,
+            "m",
+            None,
+            &claude(None, None, 143),
+            &requests(5),
+            Some("it made 5 model requests and its grant allowed 4"),
+            &bounds(1000, 0),
+            "",
+        ));
+        assert_ne!(
+            classify_failure_text(&other),
+            FailureClass::WriterUnresponsive
+        );
     }
 
     fn requests(requests: u64) -> RouteUse {

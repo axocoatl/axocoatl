@@ -798,12 +798,28 @@ merged findings lose near duplicates (same file, lines at most 2 apart, similar 
 with parsed reports, the review rounds with findings split by id, adjudications, findings
 with their reproduction classification, not-covered entries with a failure class
 (`provider_refusal`, `provider_failure`, `provider_rejected`, `unrunnable_tool_call`,
-`no_answer`, `budget`, `blocked`, `not_reached`, `runtime_limit`, `stopped`, `other`), notes, warnings, usage with retry counts, a
+`no_answer`, `budget`, `blocked`, `not_reached`, `runtime_limit`, `stopped`,
+`writer_unresponsive`, `other`), notes, warnings, usage with retry counts, a
 network summary and Keep. `RunOutcome::decide` sets the verdict and exit code with the
-precedence error (5) > interrupted (6) > checks failed (1) > needs attention (2) > pass
-(0); anything not covered, a check that did not run on the final result, an unanswered
-finding, an unpassed review, an exhausted budget or a finding the loadout fails on is
-attention. Nothing is a pass by default.
+precedence error (5) > interrupted (6) > writer unresponsive (8) > checks failed (1) >
+needs attention (2) > pass (0); anything not covered, a check that did not run on the
+final result, an unanswered finding, an unpassed review, an exhausted budget or a finding
+the loadout fails on is attention. Nothing is a pass by default.
+
+**Writer idle watch.** An external writer's program (Claude Code, Codex) is one
+supervised process whose output the host sees only when it ends, so the host watches the
+one thing it does see while the program runs: the program's model requests on the
+Session's route, which `RouteMeter` already polls to count them against the grant.
+Progress is an allowed request, the end of a response to one, or a request still in
+flight; a slow model response is therefore never idle. When the program has made no
+request and awaits no response for `run.writer_idle_timeout` (15 minutes by default, `off`
+to disable), `StallWatch` stops the program as the invocation limit does, and the
+activation fails with `Axocoatl stopped the program: the writer stopped responding: …`.
+`classify_failure` reads that line as `writer_unresponsive`, which `decide` turns into
+the verdict `writer_unresponsive` and exit code 8. The program's stdin is the prompt and
+then end of input, so the program itself cannot wait on it; a command the program starts
+can, and that is what the watch ends. Required checks and the review run after the
+program has ended and are not under the watch.
 
 **Record.** `{data root}/loadout-runs/{run_id}/` holds `manifest.json` (written once, with
 the loadout's exact text), `events.jsonl` (append-only, synced, at most 100,000 events of

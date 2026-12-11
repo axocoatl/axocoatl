@@ -17,7 +17,7 @@
 //! `io.axocoatl.test=egress-<pid>-daemon` and are removed at the end.
 use super::*;
 use crate::external_agent::{self, ExternalActivationRequest};
-use crate::session_dispatch::{AutonomousActivationFactory, ExternalSettings};
+use crate::session_dispatch::{AutonomousActivationFactory, ExternalSettings, DEFAULT_IDLE_LIMIT};
 use axocoatl_config::loadout::AgentRuntime;
 
 /// An activation of an external writer, as Apply and admission create it:
@@ -511,6 +511,12 @@ async fn an_external_program_runs_only_inside_its_admitted_model_call() {
 /// environment holds, through the Session's proxy (`NODE_USE_ENV_PROXY`)
 /// and trusting the Session's authority (`NODE_EXTRA_CA_CERTS`), changes the
 /// checkout as the prompt says, and prints stream-json as Claude Code does.
+/// The prompt scripts it: `FAKE-CALLS=n` model calls `FAKE-GAP-MS=n` apart
+/// (150 ms unless said), the last of them answered only after
+/// `FAKE-SLOW-MS=n` (the upstream's `slow_ms`), and with `FAKE-HANG` it
+/// then stops responding as the 1.5.0 release run's Claude Code did: it
+/// starts a command of its own that reads a stdin nobody writes to or
+/// closes (`cat >> /dev/null`) and waits for it, printing no result.
 const FAKE_CLAUDE: &str = r##"#!/usr/bin/env node
 const fs = require("fs");
 const args = process.argv.slice(2);
@@ -534,10 +540,13 @@ if (prompt.includes("WRITE-OUTSIDE")) fs.writeFileSync("outside.txt", "outside t
   out({ type: "system", subtype: "init", model: facts.model, tools: ["Bash"] });
   let answer;
   const calls = Number((prompt.match(/FAKE-CALLS=(\d+)/) || [])[1] || 1);
+  const gap = Number((prompt.match(/FAKE-GAP-MS=(\d+)/) || [])[1] || 150);
+  const slow = Number((prompt.match(/FAKE-SLOW-MS=(\d+)/) || [])[1] || 0);
   for (let call = 0; call < calls; call++) {
-    if (call > 0) await new Promise((resolve) => setTimeout(resolve, 150));
+    if (call > 0) await new Promise((resolve) => setTimeout(resolve, gap));
+    const wait = slow && call === calls - 1 ? "&slow_ms=" + slow : "";
     try {
-      const response = await fetch(`https://api.anthropic.com:${port}/v1/messages?beta=true`, {
+      const response = await fetch(`https://api.anthropic.com:${port}/v1/messages?beta=true${wait}`, {
         method: "POST",
         headers: { authorization: "Bearer " + process.env.CLAUDE_CODE_OAUTH_TOKEN, "content-type": "application/json", "anthropic-beta": "oauth-2025-04-20" },
         body: JSON.stringify({ model: facts.model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -546,6 +555,10 @@ if (prompt.includes("WRITE-OUTSIDE")) fs.writeFileSync("outside.txt", "outside t
     } catch (error) {
       answer = `FAKE-FETCH-FAILED ${error.cause ? error.cause.code || error.cause.message : error.message}`;
     }
+  }
+  if (prompt.includes("FAKE-HANG")) {
+    const child = require("child_process").spawn("sh", ["-c", "cat >> /dev/null"], { stdio: ["pipe", "ignore", "ignore"] });
+    await new Promise((resolve) => child.on("exit", resolve));
   }
   out({ type: "assistant", message: { content: [{ type: "text", text: "Changing src/fixed.txt." }, { type: "tool_use", id: "toolu_fake", name: "Bash", input: { command: "write src/fixed.txt" } }] } });
   out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_fake", content: JSON.stringify(facts), is_error: false }] } });
@@ -798,6 +811,7 @@ async fn actual_external_claude_code_runs_through_the_route_as_the_hardened_writ
             ExternalSettings {
                 source: Some(Arc::new(FakeRecordSource(record.clone()))),
                 meter_interval: Duration::from_millis(100),
+                idle_limit: Some(DEFAULT_IDLE_LIMIT),
                 pricing: Default::default(),
                 adjust_argv: None,
             },
@@ -1081,6 +1095,7 @@ async fn actual_external_program_is_stopped_when_its_requests_pass_the_grant() {
         ExternalSettings {
             source: Some(Arc::new(FakeRecordSource(record.clone()))),
             meter_interval: Duration::from_millis(50),
+            idle_limit: Some(DEFAULT_IDLE_LIMIT),
             pricing: Default::default(),
             adjust_argv: None,
         },
@@ -1118,6 +1133,228 @@ async fn actual_external_program_is_stopped_when_its_requests_pass_the_grant() {
         .unwrap();
     assert!(!usage.tokens.complete);
     assert_eq!(egress.live_bindings(), 0);
+}
+
+// ------------------------------------------- a writer that stops responding
+
+/// What one run of the stand-in `claude` under an idle limit showed.
+struct IdleRun {
+    accepted: bool,
+    failure: String,
+    /// The activation's recorded output: its accepted answer, or the
+    /// `Activation failed: …` line a run's Outcome reads its reason from.
+    output: String,
+    /// From the activation's start to its settlement.
+    elapsed: Duration,
+    /// The model calls the upstream received.
+    calls: usize,
+    /// Whether the program's usage settled from its own report.
+    usage_complete: bool,
+    /// `cat` processes left in the Session container afterwards.
+    left_running: String,
+}
+
+/// Run the stand-in `claude` as an external writer in a hardened egress
+/// Session, scripted by `script` (see [`FAKE_CLAUDE`]), with `idle_limit` as
+/// its `run.writer_idle_timeout`.
+async fn run_fake_claude_under_idle_limit(script: &str, idle_limit: Duration) -> IdleRun {
+    use crate::egress_broker::UpstreamConnector;
+    use crate::session_egress::route_tests::{loopback_is_public, Upstream};
+    use crate::session_egress::tests::{FakeRecord, FakeResolver};
+    use crate::session_egress::{EgressPolicyConfig, RouteSettings, SessionEgress};
+    use std::os::unix::fs::PermissionsExt;
+    let image = external_test_image();
+    let upstream_network = EgressUpstream::start();
+    let upstream = Upstream::start("api.anthropic.com").await;
+    let port = upstream.addr.port();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::secret_store::set_secret(store.path(), "claude-code-oauth", b"sk-ant-oat01-idle")
+        .unwrap();
+    let ca_file = store.path().join("upstream-ca.pem");
+    std::fs::write(&ca_file, upstream.ca.pem()).unwrap();
+    std::fs::set_permissions(&ca_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut route = external_agent::routes_for(AgentRuntime::ClaudeCode)
+        .unwrap()
+        .remove(0);
+    route.ports = Some(vec![port]);
+    route.upstream_ca = Some(ca_file.display().to_string());
+    let mut f = fixture().await;
+    let record = Arc::new(FakeRecord::default());
+    let egress = SessionEgress::open_session(
+        f.owner.metadata().session_id.clone(),
+        EgressPolicyConfig {
+            routes: vec![route],
+            credentials: std::collections::BTreeMap::from([(
+                "claude-code-oauth".to_string(),
+                crate::secret_store::credential_source(store.path(), "claude-code-oauth")
+                    .unwrap()
+                    .unwrap(),
+            )]),
+            ..EgressPolicyConfig::default()
+        },
+        record.clone(),
+        FakeResolver::with(&[("api.anthropic.com", &["127.0.0.1"])]),
+        Some(f.owner.inner.data_root.child("egress-env").unwrap()),
+        loopback_is_public,
+        RouteSettings {
+            upstream: Arc::new(UpstreamConnector::with_local_check(Arc::new(|_| false))),
+            ..RouteSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sandbox = external_sandbox(&mut f, &image, &upstream_network, egress.clone()).await;
+    git_init(f._workspace.path());
+    let config = external_agent::external_agent_config(
+        AgentConfig {
+            id: AgentId::new("conversation"),
+            ..Default::default()
+        },
+        AgentRuntime::ClaudeCode,
+        "claude-sonnet-4-5",
+    )
+    .unwrap();
+    let r = run_with_config(
+        &mut f,
+        config,
+        &format!("FAKE-TASK FAKE-PORT={port} {script}"),
+    );
+    let factory = r.controller.external_activation_factory(
+        Arc::new(NativeStub(AtomicUsize::new(0))),
+        Arc::new(Counter),
+        ExternalSettings {
+            source: Some(Arc::new(FakeRecordSource(record.clone()))),
+            meter_interval: Duration::from_millis(50),
+            idle_limit: Some(idle_limit),
+            pricing: Default::default(),
+            adjust_argv: None,
+        },
+    );
+    let resources = factory.resources(&input_of(&r)).await.unwrap();
+    let started = std::time::Instant::now();
+    // Far beyond any limit a test sets: a run that hangs fails here.
+    let settled = tokio::time::timeout(Duration::from_secs(240), async {
+        r.controller
+            .prepare_repository_activation(r.activation.clone(), resources, r.resource.clone())
+            .unwrap()
+            .run()
+            .await
+    })
+    .await
+    .expect("the activation did not end by itself")
+    .unwrap();
+    let elapsed = started.elapsed();
+    // The program's whole tree ended with it: no command of its own is left.
+    let left_running = sandbox
+        .exec(
+            &[
+                "sh",
+                "-c",
+                "grep -lx cat /proc/[0-9]*/comm 2>/dev/null; true",
+            ],
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .stdout;
+    let idle = f.owner.execution_is_idle();
+    sandbox.stop_checked().await.unwrap();
+    assert!(idle.unwrap());
+    assert_eq!(egress.live_bindings(), 0);
+    let usage = r
+        .controller
+        .activation_provider_usage(&r.activation)
+        .unwrap();
+    IdleRun {
+        accepted: settled.accepted,
+        failure: settled.failure.clone().unwrap_or_default(),
+        output: settled.output.content().output.text.clone(),
+        elapsed,
+        calls: upstream
+            .seen()
+            .iter()
+            .filter(|request| request.path == "/v1/messages")
+            .count(),
+        usage_complete: usage.tokens.complete,
+        left_running,
+    }
+}
+
+/// A writer that stops responding ends on its own. The stand-in `claude`
+/// makes two model calls, then waits forever on a command of its own that
+/// reads a stdin nobody will write to or close, as the 1.5.0 release run's
+/// Claude Code did for 586 seconds until a person stopped it. Here the host
+/// stops it once it has made no model request for the idle limit: the
+/// activation fails with "the writer stopped responding", which classifies
+/// as `writer_unresponsive` (the run's verdict and exit code 8 are decided
+/// from that class), within the limit and long before the activation's wall
+/// clock; the program's whole process tree is gone, and its unreported
+/// usage keeps the reservation charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Podman (CONTAINER_CONNECTION) and the egress-capable embedded helper"]
+async fn actual_external_program_that_stops_responding_is_stopped_with_its_own_reason() {
+    use axocoatl_session::failure_class::classify_failure_text;
+    use axocoatl_session::run_outcome::FailureClass;
+    let limit = Duration::from_secs(5);
+    let run = run_fake_claude_under_idle_limit("FAKE-CALLS=2 FAKE-HANG", limit).await;
+    assert!(!run.accepted);
+    assert!(
+        run.failure.contains(
+            "Axocoatl stopped the program: the writer stopped responding: its program made no \
+             model request, and awaited no response, for 5s (run.writer_idle_timeout), after 2 \
+             model requests"
+        ),
+        "{}",
+        run.failure
+    );
+    // What the record keeps is the host's line, which the Outcome classifies.
+    assert!(
+        run.output.starts_with(
+            "Activation failed: LLM provider error: Streaming error: Axocoatl stopped the \
+             program: the writer stopped responding"
+        ),
+        "{}",
+        run.output
+    );
+    assert_eq!(
+        classify_failure_text(&run.output),
+        FailureClass::WriterUnresponsive,
+        "{}",
+        run.output
+    );
+    assert_eq!(run.calls, 2);
+    // Not before the limit, and within it plus what starting and stopping a
+    // program in a container takes: never the activation's wall clock.
+    assert!(run.elapsed >= limit, "{:?}", run.elapsed);
+    assert!(
+        run.elapsed < limit + Duration::from_secs(40),
+        "{:?}",
+        run.elapsed
+    );
+    assert_eq!(run.left_running.trim(), "", "{}", run.left_running);
+    assert!(!run.usage_complete);
+}
+
+/// A slow but live writer is not stopped. The stand-in `claude` makes four
+/// model calls 2.5 seconds apart, and the last is answered only after 8
+/// seconds (a slow model response): it runs for about three times the idle
+/// limit of 5 seconds, but never goes that long without a model request or
+/// one awaiting its response, so it finishes and its answer is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Podman (CONTAINER_CONNECTION) and the egress-capable embedded helper"]
+async fn actual_external_program_that_is_slow_but_live_is_not_stopped() {
+    let limit = Duration::from_secs(5);
+    let run =
+        run_fake_claude_under_idle_limit("FAKE-CALLS=4 FAKE-GAP-MS=2500 FAKE-SLOW-MS=8000", limit)
+            .await;
+    assert!(run.accepted, "{}", run.failure);
+    assert_eq!(run.failure, "");
+    assert!(run.output.contains("FAKE-ANSWER 200"), "{}", run.output);
+    assert_eq!(run.calls, 4);
+    // It outlasted the limit three times over.
+    assert!(run.elapsed >= Duration::from_secs(15), "{:?}", run.elapsed);
+    assert!(run.usage_complete);
 }
 
 // ----------------------------------------------- the pinned programs
@@ -1361,6 +1598,7 @@ async fn actual_pinned_claude_code_and_codex_run_through_the_route() {
             ExternalSettings {
                 source: Some(Arc::new(FakeRecordSource(record.clone()))),
                 meter_interval: Duration::from_millis(200),
+                idle_limit: Some(DEFAULT_IDLE_LIMIT),
                 pricing: Default::default(),
                 adjust_argv: Some(adjust),
             },
@@ -1536,6 +1774,7 @@ async fn actual_external_program_refuses_a_session_without_workload_users() {
         ExternalSettings {
             source: Some(Arc::new(FakeRecordSource(record.clone()))),
             meter_interval: Duration::from_millis(100),
+            idle_limit: Some(DEFAULT_IDLE_LIMIT),
             pricing: Default::default(),
             adjust_argv: None,
         },

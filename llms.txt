@@ -109,7 +109,7 @@ loadouts; it never runs one.
 Session runs under network egress (or none) with non-root workload users; global defaults do not
 change. Exit codes: 0 pass, 1 required checks failed, 2 needs attention (review not
 passed, a finding unanswered, anything not covered, budget), 3 usage, 4 daemon
-unavailable, 5 infrastructure, 6 interrupted, 7 busy (another run or turn holds the repository). `--junit` writes JUnit of checks and
+unavailable, 5 infrastructure, 6 interrupted, 7 busy (another run or turn holds the repository), 8 the writer stopped responding (new after 1.5.3: a Claude Code or Codex writer made no model request for `run.writer_idle_timeout`, 15 minutes by default, and was stopped). `--junit` writes JUnit of checks and
 findings; `--record` writes the whole Session record as one JSON Lines file that
 `axocoatl record verify` checks (the file is checksummed, not signed). On completion of an admitted loadout run, the daemon signs a receipt
 with an Ed25519 key kept in the data directory (workbench turns get none) (an in-toto statement in a DSSE

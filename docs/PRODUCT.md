@@ -323,7 +323,7 @@ that refuses the run instead of weakening it. The run drives one turn (three for
 audit) through the same Team and budget, grant, check, review and record machinery as
 the workbench, then decides an Outcome and an exit code: 0 pass, 1 required checks
 failed, 2 needs attention, 3 usage, 4 daemon unavailable, 5 infrastructure, 6
-interrupted. It can write JUnit and a single-file record bundle, and Keep as PR commits a
+interrupted, 7 busy, 8 the writer stopped responding. It can write JUnit and a single-file record bundle, and Keep as PR commits a
 passing run to a new branch and, opt-in, opens a pull request with host `git` and `gh`.
 
 After an admitted loadout run finishes, whatever its verdict, the daemon attempts to

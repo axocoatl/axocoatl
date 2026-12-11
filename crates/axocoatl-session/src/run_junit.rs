@@ -516,6 +516,15 @@ fn verdict_case(outcome: &RunOutcome) -> Case {
             kind: "interrupted".into(),
             message: "the run was interrupted".into(),
         }),
+        // An error, not a failure of the code: the run did not finish.
+        RunVerdict::WriterUnresponsive => case.status(Status::Error {
+            kind: "writer_unresponsive".into(),
+            message: if reasons.is_empty() {
+                "the writer stopped responding".into()
+            } else {
+                reasons
+            },
+        }),
         RunVerdict::Error => case.status(Status::Error {
             kind: if outcome.exit_code == crate::run_outcome::exit_code::BUSY {
                 "busy"
@@ -1354,6 +1363,60 @@ mod tests {
         assert!(xml.contains(
             "<testsuites name=\"axocoatl\" tests=\"2\" failures=\"0\" errors=\"0\" skipped=\"0\""
         ));
+    }
+
+    /// A run whose writer stopped responding is an error of its own kind,
+    /// with its exit code and the reason first; the writer's not-covered
+    /// entry carries the class and the recorded failure.
+    #[test]
+    fn an_unresponsive_writer_is_a_verdict_error_of_its_kind() {
+        let mut outcome = fixture();
+        outcome.checks = vec![check("tests", CheckState::NotRun)];
+        outcome.review = None;
+        outcome.adjudications.clear();
+        outcome.findings.clear();
+        outcome.not_covered = vec![NotCovered {
+            area: "writer".into(),
+            class: FailureClass::WriterUnresponsive,
+            detail: "Activation failed: LLM provider error: Streaming error: Axocoatl stopped \
+                     the program: the writer stopped responding: its program made no model \
+                     request, and awaited no response, for 15m (run.writer_idle_timeout), \
+                     after 8 model requests"
+                .into(),
+            node_id: None,
+            turn_id: None,
+        }];
+        assert_eq!(
+            outcome.decide(VerdictInputs {
+                turn_needs_attention: true,
+                ..VerdictInputs::default()
+            }),
+            exit_code::WRITER_UNRESPONSIVE
+        );
+        let xml = render_junit(&outcome).unwrap();
+        assert!(
+            xml.contains("<property name=\"axocoatl.exit_code\" value=\"8\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<property name=\"axocoatl.verdict\" value=\"writer_unresponsive\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<error type=\"writer_unresponsive\" message=\"The writer stopped responding: \
+                 Axocoatl stopped writer after it made no model request for the configured time"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<failure type=\"not_covered\" message=\"writer_unresponsive: Activation \
+                 failed: LLM provider error: Streaming error: Axocoatl stopped the program: the \
+                 writer stopped responding: "
+            ),
+            "{xml}"
+        );
     }
 
     #[test]

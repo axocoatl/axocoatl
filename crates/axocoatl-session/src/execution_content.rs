@@ -896,13 +896,33 @@ fn refused_response_reason(rest: &str) -> Option<&str> {
 pub const STOPPED_BEFORE_CAPTURE: &str =
     "it was stopped before the host could capture which files it changed";
 
+/// How the host's stop of an external writer's program begins in its
+/// failure line, before the reason.
+pub const HOST_STOPPED_PROGRAM: &str = "Axocoatl stopped the program: ";
+
+/// The reason the host gives, after [`HOST_STOPPED_PROGRAM`], when it stopped
+/// an external writer's program because it made no model request for the
+/// configured time. The run's verdict and exit code are decided from it.
+pub const WRITER_STOPPED_RESPONDING: &str = "the writer stopped responding";
+
+/// Whether the host's provider-error line says it stopped an external
+/// writer's program for not responding: its own words right after its own
+/// error prefix, never the same words later in the line.
+fn names_unresponsive_writer(rest: &str) -> bool {
+    rest.strip_prefix("Streaming error: ")
+        .or_else(|| refused_response_reason(rest))
+        .and_then(|said| said.strip_prefix(HOST_STOPPED_PROGRAM))
+        .is_some_and(|reason| reason.starts_with(WRITER_STOPPED_RESPONDING))
+}
+
 /// A failed activation's cause in plain terms, with its recommended step.
 /// The step is a suggestion for a person; nothing runs by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActivationFailureView {
     /// provider_incomplete | provider_error | provider_refusal |
     /// unrunnable_tool_call | no_answer | budget_limited | round_limit | context_limit |
-    /// scope_violation | capture_unavailable | stopped | admission | other
+    /// scope_violation | capture_unavailable | stopped | writer_unresponsive | admission |
+    /// other
     pub class: &'static str,
     pub explanation: String,
     /// continue | finish_partial | review_then_finish | inspect
@@ -961,6 +981,21 @@ pub fn classify_activation_failure(text: &str) -> Option<ActivationFailureView> 
                           nothing from that response ran."
                 .into(),
             next_step: "continue",
+            http_status: None,
+            refusal: false,
+        });
+    }
+    // The host stopped an external writer's program that made no model
+    // request for the configured time: not the provider's failure, and never
+    // run again by itself.
+    if provider.is_some_and(names_unresponsive_writer) {
+        return Some(ActivationFailureView {
+            class: "writer_unresponsive",
+            explanation: "The writer's program made no model request for the configured time \
+                          (run.writer_idle_timeout), so Axocoatl stopped it. Any change it made \
+                          is kept; review it before keeping or undoing it."
+                .into(),
+            next_step: "review_then_finish",
             http_status: None,
             refusal: false,
         });
