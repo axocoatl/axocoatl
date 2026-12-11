@@ -624,6 +624,13 @@ mod tests {
             line("Network error: dns error: no such host"),
             line("openrouter API error: 429 - busy (Retry-After: 3600 s)"),
             line("Rate limited by openrouter. Retry after Some(3600)s"),
+            // A writer the host stopped for not responding is not run again,
+            // though its reason names the setting `run.writer_idle_timeout`.
+            line(
+                "Streaming error: Axocoatl stopped the program: the writer stopped responding: \
+                 its program made no model request, and awaited no response, for 15m \
+                 (run.writer_idle_timeout), after 8 model requests",
+            ),
             "Activation failed: LLM provider stream ended early".to_owned(),
             "Activation failed: Tool call failed: API error: 502 - timed out".to_owned(),
             format!("Something else\n{}", line("openrouter API error: 502 - x")),

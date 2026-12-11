@@ -1476,6 +1476,64 @@ prompt: "{task}"
         );
     }
 
+    /// A run whose writer was stopped for going quiet ends with its own
+    /// verdict and exit code, not a generic "needs attention": the Outcome
+    /// the run finishes with, the one its receipt signs and its JUnit report
+    /// all say the writer stopped responding, ahead of the check that never
+    /// ran because of it.
+    #[tokio::test]
+    async fn a_run_whose_writer_stopped_responding_exits_with_its_own_code() {
+        let run = context(&[], later());
+        let reason = "Activation failed: LLM provider error: Streaming error: Axocoatl stopped \
+                      the program: the writer stopped responding: its program made no model \
+                      request, and awaited no response, for 15m (run.writer_idle_timeout), \
+                      after 8 model requests";
+        let mut stalled = observation(
+            TurnState::NeedsAttention,
+            vec![check(CheckState::NotRun)],
+            review(false, "openai/gpt-oss-120b"),
+        );
+        stalled.nodes[0].generations[0].state = NodeState::Failed;
+        stalled.nodes[0].generations[0].answer = None;
+        stalled.nodes[0].generations[0].failure = Some(NodeFailure {
+            class: class_of(reason, None),
+            message: reason.into(),
+        });
+        let host = host(vec![stalled]);
+        let outcome = run_to_outcome(&host, &run).await.unwrap();
+        assert_eq!(outcome.verdict, RunVerdict::WriterUnresponsive);
+        assert_eq!(outcome.exit_code, exit_code::WRITER_UNRESPONSIVE);
+        assert_eq!(
+            outcome.attention[0],
+            "The writer stopped responding: Axocoatl stopped writer after it made no model \
+             request for the configured time"
+        );
+        assert_eq!(outcome.not_covered.len(), 1);
+        assert_eq!(
+            outcome.not_covered[0].class,
+            FailureClass::WriterUnresponsive
+        );
+        assert_eq!(outcome.not_covered[0].detail, reason);
+        assert_eq!(host.finished.lock().unwrap().as_ref(), Some(&outcome));
+        let (sealed, _) = host.sealed.lock().unwrap().clone().unwrap();
+        assert_eq!(sealed, outcome);
+        let recorded = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(recorded["verdict"], "writer_unresponsive");
+        assert_eq!(recorded["exit_code"], 8);
+        assert_eq!(recorded["not_covered"][0]["class"], "writer_unresponsive");
+        let junit = axocoatl_session::run_junit::render_junit(&outcome).unwrap();
+        assert!(
+            junit.contains(r#"<property name="axocoatl.exit_code" value="8"/>"#),
+            "{junit}"
+        );
+        assert!(
+            junit.contains(
+                r#"<error type="writer_unresponsive" message="The writer stopped responding: "#
+            ),
+            "{junit}"
+        );
+    }
+
     /// A node that failed with an empty reason is not covered with a reason
     /// that says so, never `other: ` with nothing after it.
     #[test]

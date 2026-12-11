@@ -349,6 +349,7 @@ fn verdict_words(verdict: RunVerdict) -> &'static str {
         RunVerdict::ChecksFailed => "required checks failed",
         RunVerdict::NeedsAttention => "needs attention",
         RunVerdict::Interrupted => "interrupted",
+        RunVerdict::WriterUnresponsive => "writer stopped responding",
         RunVerdict::Error => "error",
     }
 }

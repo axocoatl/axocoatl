@@ -67,11 +67,17 @@ pub struct AxocoatlConfig {
 pub struct RunConfigYaml {
     #[serde(default, skip_serializing_if = "RunModelsYaml::is_empty")]
     pub models: RunModelsYaml,
+    /// How long an external writer's program (Claude Code or Codex) may go
+    /// without a model request before Axocoatl stops it as not responding:
+    /// a duration such as `90s`, `15m` or `1h`, or `off`. Absent: 15 minutes
+    /// (`run_defaults::writer_idle_timeout_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_idle_timeout: Option<String>,
 }
 
 impl RunConfigYaml {
     pub fn is_empty(&self) -> bool {
-        self.models.is_empty()
+        self.models.is_empty() && self.writer_idle_timeout.is_none()
     }
 }
 

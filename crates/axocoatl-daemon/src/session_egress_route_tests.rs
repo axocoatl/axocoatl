@@ -114,6 +114,21 @@ impl Upstream {
                                 path: request.uri().path().to_string(),
                                 authorization,
                             });
+                            // `slow_ms=n` in the query: answer after n
+                            // milliseconds, as a slow model does.
+                            if let Some(ms) = request
+                                .uri()
+                                .query()
+                                .into_iter()
+                                .flat_map(|query| query.split('&'))
+                                .find_map(|pair| pair.strip_prefix("slow_ms="))
+                                .and_then(|ms| ms.parse::<u64>().ok())
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    ms.min(60_000),
+                                ))
+                                .await;
+                            }
                             Ok::<_, Infallible>(upstream_response(&request))
                         }
                     });

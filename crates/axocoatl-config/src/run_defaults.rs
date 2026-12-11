@@ -24,6 +24,45 @@ pub const NATIVE_PROVIDERS: [&str; 2] = ["ollama", "openrouter"];
 /// program calls (`anthropic` for Claude Code, `openai` for Codex).
 pub const WRITER_PROVIDERS: [&str; 4] = ["ollama", "openrouter", "anthropic", "openai"];
 
+/// `run.writer_idle_timeout` when the configuration does not set it: how
+/// long an external writer's program may go without a model request before
+/// Axocoatl stops it as not responding. Fifteen minutes: longer than the ten
+/// minutes that Claude Code's documented defaults allow a command it runs
+/// (`BASH_MAX_TIMEOUT_MS`), so a command the writer itself runs to that
+/// limit is not taken for a stall.
+pub const DEFAULT_WRITER_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// The shortest `run.writer_idle_timeout`: a program takes seconds to start
+/// before its first model request.
+pub const MIN_WRITER_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// The longest `run.writer_idle_timeout`: a run's own wall clock ends first.
+pub const MAX_WRITER_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+/// The `run.writer_idle_timeout` value that turns the limit off.
+pub const WRITER_IDLE_TIMEOUT_OFF: &str = "off";
+
+/// `run.writer_idle_timeout` in seconds: the configured duration, the
+/// default when it is absent, and `None` when it is `off`. `Err` says why a
+/// value is refused.
+pub fn writer_idle_timeout_secs(run: &RunConfigYaml) -> Result<Option<u64>, String> {
+    let Some(text) = run.writer_idle_timeout.as_deref() else {
+        return Ok(Some(DEFAULT_WRITER_IDLE_TIMEOUT_SECS));
+    };
+    if text.trim() == WRITER_IDLE_TIMEOUT_OFF {
+        return Ok(None);
+    }
+    let secs = crate::loadout::parse_duration_secs(text)
+        .ok_or_else(|| "It is a duration such as 90s, 15m or 1h, or off".to_string())?;
+    if !(MIN_WRITER_IDLE_TIMEOUT_SECS..=MAX_WRITER_IDLE_TIMEOUT_SECS).contains(&secs) {
+        return Err(format!(
+            "It is at least {MIN_WRITER_IDLE_TIMEOUT_SECS} seconds (a program takes seconds to \
+             start before its first model request) and at most 24 hours"
+        ));
+    }
+    Ok(Some(secs))
+}
+
 /// One configured default a run considered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunModelDefault {
@@ -68,6 +107,14 @@ fn invalid(field: &str, value: &str, reason: String, suggestion: &str) -> Config
 /// ([`WRITER_PROVIDERS`]), the reviewer on a native provider
 /// ([`NATIVE_PROVIDERS`]), and the two are different models.
 pub fn validate_run_defaults(run: &RunConfigYaml) -> Result<(), ConfigError> {
+    writer_idle_timeout_secs(run).map_err(|reason| {
+        invalid(
+            "run.writer_idle_timeout",
+            run.writer_idle_timeout.as_deref().unwrap_or_default(),
+            reason,
+            "Write it like 15m (the default), or off to never stop a writer for not responding",
+        )
+    })?;
     let models = &run.models;
     let mut parsed = Vec::new();
     for (role, value) in models.roles() {
@@ -242,7 +289,45 @@ mod tests {
     fn run(writer: Option<&str>, reviewer: Option<&str>) -> RunConfigYaml {
         RunConfigYaml {
             models: models(writer, reviewer),
+            ..RunConfigYaml::default()
         }
+    }
+
+    /// `run.writer_idle_timeout` is fifteen minutes unless the configuration
+    /// says otherwise, `off` turns it off, and a value that is no duration,
+    /// too short for a program to start, or longer than a day is refused
+    /// when the configuration loads.
+    #[test]
+    fn the_writer_idle_timeout_has_a_default_and_is_checked() {
+        let with = |value: &str| RunConfigYaml {
+            writer_idle_timeout: Some(value.to_string()),
+            ..RunConfigYaml::default()
+        };
+        assert_eq!(
+            writer_idle_timeout_secs(&RunConfigYaml::default()),
+            Ok(Some(900))
+        );
+        assert_eq!(writer_idle_timeout_secs(&with("90s")), Ok(Some(90)));
+        assert_eq!(writer_idle_timeout_secs(&with("5m")), Ok(Some(300)));
+        assert_eq!(writer_idle_timeout_secs(&with("1h")), Ok(Some(3600)));
+        assert_eq!(writer_idle_timeout_secs(&with("off")), Ok(None));
+        validate_run_defaults(&with("20m")).unwrap();
+        validate_run_defaults(&with("off")).unwrap();
+        for refused in ["", "15", "soon", "0s", "29s", "25h", "-5m", "on"] {
+            let error = validate_run_defaults(&with(refused)).unwrap_err();
+            assert!(
+                error.to_string().contains("run.writer_idle_timeout"),
+                "{refused}: {error}"
+            );
+        }
+        // Read from the configuration's YAML, beside run.models.
+        let config: RunConfigYaml = crate::yaml::from_str(
+            "models:\n  reviewer: \"ollama:gpt-oss:20b\"\nwriter_idle_timeout: 10m\n",
+        )
+        .unwrap();
+        assert_eq!(writer_idle_timeout_secs(&config), Ok(Some(600)));
+        assert!(!config.is_empty());
+        assert!(!with("off").is_empty());
     }
 
     /// The file's `run.models` alone, whatever else the file holds; none in

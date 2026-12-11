@@ -219,8 +219,10 @@ which names that Session and turn; [`axocoatl run`](/reference/run/#exit-codes) 
 The Outcome (`schema` `axocoatl.run-outcome/1`) holds `run_id`, `session_id`,
 `workspace_id`, `loadout` (`{id, version, kind, digest, builtin}`), `task`,
 `started_at_ms`, `finished_at_ms`, `verdict` (`pass`, `checks_failed`,
-`needs_attention`, `interrupted` or `error`), `exit_code` (7 with verdict `error` when a
-turn could not start because the Workspace was held), `attention` (the reasons, in
+`needs_attention`, `interrupted`, `writer_unresponsive` or `error`), `exit_code` (7 with
+verdict `error` when a turn could not start because the Workspace was held; 8 with
+verdict `writer_unresponsive` when a Claude Code or Codex writer
+[stopped responding](/configure/external-agents/#a-writer-that-stops-responding)), `attention` (the reasons, in
 words), `turns`, `checks` (each with `name`, `argv`, `state`, `timeout_ms`, `exit_code`,
 output tails, `candidate_sha256`, `report` and `reason`), `review` (the reviewer and every
 round's verdict and numbered findings), `adjudications` (`round`, `finding_id`, `finding`,

@@ -24,7 +24,7 @@ use axocoatl_session::run_outcome::LoadoutRef;
 use axocoatl_session::run_record::SessionLoadoutBinding;
 use axocoatl_session::session_history::SessionHistoryEntry;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CHILD: &str = "AXOCOATL_EXTERNAL_TURN_TEST_CHILD";
 const MODULE: &str = "bootstrap::external_agent_host::turn_tests";
@@ -347,6 +347,24 @@ const PROGRAM_COMMAND: &str = "printf 'fixed\\n' > fixed.txt && \
 (id -u; grep -E '^(NoNewPrivs|CapEff):' /proc/self/status) > /tmp/axocoatl-program-identity.txt 2>&1; \
 cat fixed.txt";
 
+/// What the fake Messages API asks Claude Code to run when [`STALLS`] is set:
+/// a command that waits for input that never comes, as the writer's own
+/// command did in the 1.5.0 release run that sat for 586 seconds. It reads a
+/// FIFO nobody writes to, so it waits whatever stdin Claude Code gives a
+/// command (which it records first, for the test to report).
+const STALL_COMMAND: &str = "ls -l /proc/self/fd/0 > /tmp/axocoatl-program-stdin.txt 2>&1; \
+mkfifo /tmp/axocoatl-never && cat /tmp/axocoatl-never >> /dev/null";
+
+/// Whether the fake Messages API asks for [`STALL_COMMAND`] in place of
+/// [`PROGRAM_COMMAND`], and the daemon runs with a `run.writer_idle_timeout`
+/// of [`STALL_LIMIT_SECS`]. One test sets it, in its own process.
+static STALLS: AtomicBool = AtomicBool::new(false);
+
+/// The `run.writer_idle_timeout` of the run whose writer stalls: the shortest
+/// the configuration accepts, and a quarter of the two minutes Claude Code
+/// gives a command it runs before it does anything about it.
+const STALL_LIMIT_SECS: u64 = 30;
+
 /// One request the fake model API received.
 #[derive(Debug, Clone)]
 struct ApiRequest {
@@ -417,7 +435,11 @@ fn anthropic_answer(body: &serde_json::Value) -> (String, &'static str) {
     let (block, stop) = if offers_bash && !has_result {
         (
             serde_json::json!({"type": "tool_use", "id": "toolu_axocoatl_1", "name": "Bash",
-                "input": {"command": PROGRAM_COMMAND, "description": "Fix the file"}}),
+                "input": {"command": if STALLS.load(Ordering::SeqCst) {
+                    STALL_COMMAND
+                } else {
+                    PROGRAM_COMMAND
+                }, "description": "Fix the file"}}),
             "tool_use",
         )
     } else if has_result {
@@ -1161,10 +1183,16 @@ async fn pinned_run(
     let (reviewer, reviews) = reviewer_model_server().await;
     let home = tempfile::tempdir().unwrap();
     let config_file = home.path().join("config.yaml");
+    let stalls = STALLS.load(Ordering::SeqCst);
     let yaml = format!(
         "agents: []\nproviders:\n  ollama:\n    base_url: {}\nsandbox:\n  backend: podman\n  \
-         network: bridge\nconsolidation:\n  enabled: false\n",
-        reviewer.uri()
+         network: bridge\nconsolidation:\n  enabled: false\n{}",
+        reviewer.uri(),
+        if stalls {
+            format!("run:\n  writer_idle_timeout: {STALL_LIMIT_SECS}s\n")
+        } else {
+            String::new()
+        }
     );
     std::fs::write(&config_file, &yaml).unwrap();
     std::fs::create_dir(home.path().join("loadouts")).unwrap();
@@ -1344,6 +1372,7 @@ async fn pinned_run(
         environment: Default::default(),
         request_id: loadout_id.clone(),
     };
+    let run_started = std::time::Instant::now();
     let result = async {
         let (accepted, context) = daemon.admit_loadout_run(request).await?;
         cleanup.0.lock().unwrap().push(accepted.session_id.clone());
@@ -1367,6 +1396,7 @@ async fn pinned_run(
             panic!("{recipe}: {error}");
         }
     };
+    let run_elapsed = run_started.elapsed();
     let session_id = accepted.session_id.clone();
     // The run's JUnit, as `GET /api/runs/{id}/junit` serves it.
     let junit = daemon.loadout_run_junit(&accepted.run_id).await;
@@ -1388,6 +1418,21 @@ async fn pinned_run(
                 .unwrap_or_default()
         }
     };
+    // A `cat` still running in the Session's container: the command of a
+    // stalled writer that outlived its program.
+    let left_running = sandbox
+        .exec(
+            &[
+                "sh",
+                "-c",
+                "grep -lx cat /proc/[0-9]*/comm 2>/dev/null; true",
+            ],
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|result| result.stdout)
+        .unwrap_or_else(|error| error.to_string());
+    let program_stdin = read("/tmp/axocoatl-program-stdin.txt").await;
     let program_env = read("/tmp/axocoatl-program-env.txt").await;
     let program_home = read("/tmp/axocoatl-program-home.txt").await;
     let program_identity = read("/tmp/axocoatl-program-identity.txt").await;
@@ -1487,6 +1532,125 @@ async fn pinned_run(
             .collect::<Vec<_>>()
     );
     shutdown.unwrap();
+
+    if stalls {
+        // The writer's command waited on input that never came, and its
+        // program made no further model request. The host stopped it at the
+        // limit, long before Claude Code's own two minutes for a command or
+        // the run's ten-minute wall clock, and the run ended by itself with
+        // the result that says so: in its Outcome, its JUnit and its signed
+        // receipt.
+        use axocoatl_session::run_outcome::{exit_code, FailureClass};
+        let junit = junit.unwrap_or_else(|error| panic!("{error}\n{context}"));
+        assert_eq!(outcome.verdict, RunVerdict::WriterUnresponsive, "{context}");
+        assert_eq!(
+            outcome.exit_code,
+            exit_code::WRITER_UNRESPONSIVE,
+            "{context}"
+        );
+        assert_eq!(
+            outcome.attention.first().map(String::as_str),
+            Some(
+                "The writer stopped responding: Axocoatl stopped writer after it made no model \
+                 request for the configured time"
+            ),
+            "{context}"
+        );
+        let stalled: Vec<_> = outcome
+            .not_covered
+            .iter()
+            .filter(|entry| entry.class == FailureClass::WriterUnresponsive)
+            .collect();
+        assert_eq!(stalled.len(), 1, "{context}");
+        assert_eq!(stalled[0].area, "writer", "{context}");
+        assert!(
+            stalled[0].detail.contains(&format!(
+                "Axocoatl stopped the program: the writer stopped responding: its program made \
+                 no model request, and awaited no response, for {STALL_LIMIT_SECS}s \
+                 (run.writer_idle_timeout), after "
+            )),
+            "{context}"
+        );
+        assert_eq!(outcome.turns.len(), 1, "{context}");
+        assert_eq!(
+            outcome.turns[0].state,
+            TurnState::NeedsAttention,
+            "{context}"
+        );
+        // The model asked for the command and never heard back: the program
+        // was still inside it when the host stopped it.
+        let messages: Vec<_> = seen
+            .iter()
+            .filter(|request| request.target.starts_with("/v1/messages"))
+            .collect();
+        assert!(
+            messages.iter().any(|request| request.body["tools"]
+                .as_array()
+                .is_some_and(|tools| { tools.iter().any(|tool| tool["name"] == "Bash") })),
+            "{context}"
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|request| last_tool_results(&request.body).is_empty()),
+            "{context}"
+        );
+        // Nothing of the program's is left in the Session's container.
+        assert_eq!(left_running.trim(), "", "{context}");
+        // Past the limit, and well inside the run's ten-minute wall clock.
+        assert!(
+            run_elapsed >= Duration::from_secs(STALL_LIMIT_SECS),
+            "{run_elapsed:?}\n{context}"
+        );
+        assert!(
+            run_elapsed < Duration::from_secs(300),
+            "{run_elapsed:?}\n{context}"
+        );
+        assert!(
+            junit.contains(r#"<property name="axocoatl.exit_code" value="8"/>"#),
+            "{junit}"
+        );
+        assert!(
+            junit.contains(
+                r#"<error type="writer_unresponsive" message="The writer stopped responding: "#
+            ),
+            "{junit}"
+        );
+        {
+            use axocoatl_session::receipt::{
+                check_signature, open_receipt, PublicKey, SignatureCheck,
+            };
+            let bytes = daemon
+                .loadout_run_receipt(&accepted.run_id)
+                .unwrap_or_else(|error| panic!("no receipt: {error}\n{context}"));
+            let key = daemon.receipt_public_key().await.unwrap();
+            let opened = open_receipt(&bytes).unwrap();
+            assert_eq!(
+                check_signature(&opened, &[PublicKey::from_base64(&key.public_key).unwrap()]),
+                SignatureCheck::Trusted {
+                    key_id: key.key_id.clone()
+                },
+                "{context}"
+            );
+            let predicate = &opened.statement.predicate;
+            assert_eq!(predicate.run.run_id, accepted.run_id, "{context}");
+            assert_eq!(
+                predicate.verdict,
+                RunVerdict::WriterUnresponsive,
+                "{context}"
+            );
+            assert_eq!(predicate.exit_code, 8, "{context}");
+            assert_eq!(predicate.attention, outcome.attention, "{context}");
+        }
+        eprintln!(
+            "{recipe}: the stalled run ended by itself after {run_elapsed:?} with exit code {} \
+             ({}); its command's stdin was: {}",
+            outcome.exit_code,
+            stalled[0].detail,
+            program_stdin.trim()
+        );
+        return;
+    }
 
     if api_rejects {
         // The model API refused the stored credential: the run needs
@@ -2240,6 +2404,30 @@ async fn actual_reviewed_loadout_run_with_the_pinned_codex() {
     }
     run_child(
         "actual_reviewed_loadout_run_with_the_pinned_codex",
+        None,
+        true,
+    )
+    .await;
+}
+
+/// A writer that stops responding, with the pinned Claude Code from its
+/// recipe image, as in the 1.5.0 release run that sat for 586 seconds: the
+/// model asks it to run a command that waits for input that never comes
+/// ([`STALL_COMMAND`]), and the program makes no further model request.
+/// With `run.writer_idle_timeout: 30s` the host stops the program at the
+/// limit and the whole loadout run ends by itself, with the verdict
+/// `writer_unresponsive` and exit code 8 in its Outcome, its JUnit and its
+/// signed receipt (see [`pinned_run`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Podman (CONTAINER_CONNECTION) and the claude-code recipe image"]
+async fn a_pinned_claude_code_that_stops_responding_ends_its_run_with_exit_8() {
+    if std::env::var_os(CHILD).is_some() {
+        STALLS.store(true, Ordering::SeqCst);
+        pinned_run_child_body(AgentRuntime::ClaudeCode, false, false).await;
+        return;
+    }
+    run_child(
+        "a_pinned_claude_code_that_stops_responding_ends_its_run_with_exit_8",
         None,
         true,
     )

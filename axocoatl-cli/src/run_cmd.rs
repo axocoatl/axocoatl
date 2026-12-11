@@ -9,7 +9,9 @@
 //! summary (or the Outcome as JSON) to stdout, and the process exits with
 //! the Outcome's exit code: 0 pass, 1 checks failed, 2 needs attention, 3
 //! usage, 4 daemon unreachable or token refused, 5 infrastructure, 6
-//! interrupted, 7 busy (another run or Session holds the Workspace).
+//! interrupted, 7 busy (another run or Session holds the Workspace), 8 the
+//! writer stopped responding (an external writer's program made no model
+//! request for `run.writer_idle_timeout`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -2482,6 +2484,93 @@ mod tests {
                 "· no receipt written to {}: run {RUN} has no receipt: the key cannot be read",
                 receipt.display()
             )),
+            "{err}"
+        );
+    }
+
+    /// A run whose writer stopped responding exits 8, not 2: the command's
+    /// exit code is the Outcome's, the summary's first line names the
+    /// verdict, the reason comes first under it, the writer is listed as not
+    /// covered with its class, and nothing is kept.
+    #[tokio::test]
+    async fn a_run_whose_writer_stopped_responding_exits_8_and_says_so() {
+        use axocoatl_session::run_outcome::{FailureClass, NotCovered, TurnState};
+        let reason = "The writer stopped responding: Axocoatl stopped writer after it made no \
+                      model request for the configured time";
+        let detail = "Activation failed: LLM provider error: Streaming error: Axocoatl stopped \
+                      the program: the writer stopped responding: its program made no model \
+                      request, and awaited no response, for 15m (run.writer_idle_timeout), \
+                      after 8 model requests";
+        let not_covered = NotCovered {
+            area: "writer".into(),
+            class: FailureClass::WriterUnresponsive,
+            detail: detail.into(),
+            node_id: None,
+            turn_id: None,
+        };
+        let events = vec![
+            RunEvent::TurnStarted {
+                at_ms: 2,
+                turn_id: "turn-1".into(),
+                purpose: "run".into(),
+            },
+            RunEvent::TurnEnded {
+                at_ms: 3,
+                turn_id: "turn-1".into(),
+                state: TurnState::NeedsAttention,
+            },
+            RunEvent::NotCovered {
+                at_ms: 3,
+                entry: Box::new(not_covered.clone()),
+            },
+        ];
+        let stalled = outcome(
+            "writer_unresponsive",
+            serde_json::json!({
+                "exit_code": exit_code::WRITER_UNRESPONSIVE,
+                "attention": [reason, "A turn ended needing attention"],
+                "not_covered": [not_covered],
+            }),
+        );
+        assert_eq!(exit_code::WRITER_UNRESPONSIVE, 8);
+        let text = summary(&stalled);
+        assert!(
+            text.starts_with(&format!(
+                "Verdict: writer_unresponsive (exit 8)\nLoadout: fix@1 sha256:{}\nNeeds \
+                 attention: {reason}\nNeeds attention: A turn ended needing attention\n",
+                "0".repeat(64)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "\nNot covered:\n  writer: writer_unresponsive: {detail}\n"
+            )),
+            "{text}"
+        );
+        let run = fake_daemon(stalled, events, 200).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut console, out, err) = captured_console();
+        let code = run_on(
+            run_args(&run.server.uri(), dir.path(), &["--keep", "branch"]),
+            &mut console,
+            ADMISSION_NOTE_AFTER,
+        )
+        .await;
+        let (out, err) = (out.text(), err.text());
+        assert_eq!(code, exit_code::WRITER_UNRESPONSIVE, "{out}\n{err}");
+        assert!(
+            out.starts_with("Verdict: writer_unresponsive (exit 8)\n"),
+            "{out}"
+        );
+        assert!(
+            err.contains(&format!(
+                "! not covered: writer: writer_unresponsive: {detail}\n"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("· nothing kept: the run did not pass"),
             "{err}"
         );
     }

@@ -798,6 +798,7 @@ run:
   models:
     writer: "ollama:qwen3-coder:30b"   # default of a loadout's writer_model
     reviewer: "ollama:gpt-oss:20b"     # default of a loadout's reviewer_model
+  writer_idle_timeout: 15m             # stop a Claude Code or Codex writer that stops responding
 ```
 
 `axocoatl onboard` writes the models it set up here, so `axocoatl run fix --task "…"`
@@ -805,6 +806,15 @@ needs no `--model`. Each value is `provider:model`. `run.models.writer` is the d
 a loadout's `writer_model` parameter and `run.models.reviewer` of its `reviewer_model`,
 for `axocoatl run` and `POST /api/runs` alike; `--model` (or the request's `params`)
 wins. Both keys are optional, and `run:` without them is the same as no `run:`.
+
+`run.writer_idle_timeout` is how long a Claude Code or Codex writer's program may go
+without a model request, with none waiting for its response, before Axocoatl stops it
+and the run ends with [exit code 8](/reference/run/#exit-codes)
+([A writer that stops responding](/configure/external-agents/#a-writer-that-stops-responding)).
+It is a duration such as `90s`, `15m` or `1h`, from 30 seconds to 24 hours, or `off` to
+never stop a writer for this. Without the key it is 15 minutes. It applies to every
+external writer the daemon runs and is read when the daemon starts. The key is new after
+1.5.3; Axocoatl 1.5.3 and earlier refuse it as an unknown key.
 
 Validation refuses:
 
@@ -814,6 +824,7 @@ Validation refuses:
 - a writer on a provider other than `ollama`, `openrouter`, `anthropic` (Claude Code's
   models, for `fix-claude-code`) or `openai` (Codex's, for `fix-codex`);
 - the same model as writer and reviewer;
+- a `writer_idle_timeout` that is neither `off` nor a duration from 30 seconds to 24 hours;
 - any other key under `run:` or `run.models:`.
 
 A default applies to a run only where its provider fits what the parameter feeds: an

@@ -49,6 +49,11 @@ pub mod exit_code {
     /// Workspace, so the run was not admitted or its next turn could not
     /// start. Nothing is wrong with the run itself; run it again later.
     pub const BUSY: i32 = 7;
+    /// The writer stopped responding: an external writer's program (Claude
+    /// Code or Codex) made no model request for the configured time
+    /// (`run.writer_idle_timeout`), so Axocoatl stopped it and the run ended
+    /// without its result.
+    pub const WRITER_UNRESPONSIVE: i32 = 8;
 }
 
 /// The overall result.
@@ -59,6 +64,9 @@ pub enum RunVerdict {
     ChecksFailed,
     NeedsAttention,
     Interrupted,
+    /// The writer stopped responding and Axocoatl stopped its program
+    /// ([`FailureClass::WriterUnresponsive`]).
+    WriterUnresponsive,
     Error,
 }
 
@@ -70,6 +78,7 @@ impl RunVerdict {
             RunVerdict::ChecksFailed => exit_code::CHECKS_FAILED,
             RunVerdict::NeedsAttention => exit_code::NEEDS_ATTENTION,
             RunVerdict::Interrupted => exit_code::INTERRUPTED,
+            RunVerdict::WriterUnresponsive => exit_code::WRITER_UNRESPONSIVE,
             RunVerdict::Error => exit_code::INFRASTRUCTURE,
         }
     }
@@ -411,6 +420,9 @@ pub enum FailureClass {
     RuntimeLimit,
     /// Stopped by a person.
     Stopped,
+    /// An external writer's program made no model request for the
+    /// configured time, so the host stopped it.
+    WriterUnresponsive,
     /// Anything else; the message says what.
     Other,
 }
@@ -429,6 +441,7 @@ impl FailureClass {
             FailureClass::NotReached => "not_reached",
             FailureClass::RuntimeLimit => "runtime_limit",
             FailureClass::Stopped => "stopped",
+            FailureClass::WriterUnresponsive => "writer_unresponsive",
             FailureClass::Other => "other",
         }
     }
@@ -829,8 +842,11 @@ impl RunOutcome {
     /// Decide the verdict and exit code from the Outcome's lists, fill
     /// `verdict`, `exit_code` and `attention`, and return the exit code.
     ///
-    /// Precedence: error > interrupted > checks failed > needs attention >
-    /// pass. A required check that failed or timed out on the final
+    /// Precedence: error, interrupted, writer unresponsive, checks failed,
+    /// needs attention, pass; the first that applies. A run whose writer
+    /// stopped responding (something not covered with
+    /// [`FailureClass::WriterUnresponsive`]) says so before anything that
+    /// followed from it. A required check that failed or timed out on the final
     /// candidate is a checks failure; a check that never ran on it (or whose
     /// record cannot be read), a review that did not pass, a
     /// missing adjudication, anything not covered, findings that could not be
@@ -839,6 +855,21 @@ impl RunOutcome {
     /// reproduced finding needs attention. Nothing is ever silently a pass.
     pub fn decide(&mut self, inputs: VerdictInputs<'_>) -> i32 {
         let mut attention = Vec::new();
+        // First, because every other reason of such a run follows from it.
+        let unresponsive: Vec<&str> = self
+            .not_covered
+            .iter()
+            .filter(|entry| entry.class == FailureClass::WriterUnresponsive)
+            .map(|entry| entry.area.as_str())
+            .collect();
+        if !unresponsive.is_empty() {
+            attention.push(format!(
+                "The writer stopped responding: Axocoatl stopped {} after it made no model \
+                 request for the configured time",
+                unresponsive.join(", ")
+            ));
+        }
+        let writer_unresponsive = !unresponsive.is_empty();
         let checks_failed = self
             .checks
             .iter()
@@ -947,6 +978,8 @@ impl RunOutcome {
             RunVerdict::Error
         } else if inputs.interrupted {
             RunVerdict::Interrupted
+        } else if writer_unresponsive {
+            RunVerdict::WriterUnresponsive
         } else if checks_failed {
             RunVerdict::ChecksFailed
         } else if !attention.is_empty() {
@@ -1405,6 +1438,72 @@ mod tests {
         );
     }
 
+    /// A writer that stopped responding decides the verdict and its own exit
+    /// code, before the failed check and the attention reasons that follow
+    /// from it; an interruption or an infrastructure error still outranks it,
+    /// and any other not-covered class leaves the verdict as it was.
+    #[test]
+    fn an_unresponsive_writer_has_its_own_verdict_and_exit_code() {
+        let stalled = || NotCovered {
+            area: "writer".into(),
+            class: FailureClass::WriterUnresponsive,
+            detail: "Activation failed: LLM provider error: Streaming error: Axocoatl stopped \
+                     the program: the writer stopped responding"
+                .into(),
+            node_id: None,
+            turn_id: None,
+        };
+        let mut run = outcome();
+        run.checks.push(check(CheckState::Failed));
+        run.not_covered.push(stalled());
+        assert_eq!(
+            run.decide(VerdictInputs {
+                turn_needs_attention: true,
+                ..VerdictInputs::default()
+            }),
+            exit_code::WRITER_UNRESPONSIVE
+        );
+        assert_eq!(exit_code::WRITER_UNRESPONSIVE, 8);
+        assert_eq!(run.verdict, RunVerdict::WriterUnresponsive);
+        assert_eq!(
+            serde_json::to_value(run.verdict).unwrap(),
+            "writer_unresponsive"
+        );
+        assert_eq!(
+            run.attention[0],
+            "The writer stopped responding: Axocoatl stopped writer after it made no model \
+             request for the configured time"
+        );
+        assert!(run.attention.len() > 1, "{:?}", run.attention);
+        // Interrupted and error outrank it.
+        let mut run = outcome();
+        run.not_covered.push(stalled());
+        assert_eq!(
+            run.decide(VerdictInputs {
+                interrupted: true,
+                ..VerdictInputs::default()
+            }),
+            exit_code::INTERRUPTED
+        );
+        let mut run = outcome();
+        run.not_covered.push(stalled());
+        run.error = Some("environment failed".into());
+        assert_eq!(
+            run.decide(VerdictInputs::default()),
+            exit_code::INFRASTRUCTURE
+        );
+        // A writer stopped for another reason is not this verdict.
+        let mut run = outcome();
+        run.not_covered.push(NotCovered {
+            class: FailureClass::Stopped,
+            ..stalled()
+        });
+        assert_eq!(
+            run.decide(VerdictInputs::default()),
+            exit_code::NEEDS_ATTENTION
+        );
+    }
+
     /// A Codex run's cost is only what its calls reserved: the summary
     /// never shows that as the run's cost.
     #[test]
@@ -1707,6 +1806,7 @@ mod tests {
             NotReached,
             RuntimeLimit,
             Stopped,
+            WriterUnresponsive,
             Other,
         ] {
             assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());

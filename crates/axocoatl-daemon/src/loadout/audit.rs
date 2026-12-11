@@ -1007,6 +1007,7 @@ pub fn class_name(class: FailureClass) -> &'static str {
         FailureClass::NotReached => "not_reached",
         FailureClass::RuntimeLimit => "runtime_limit",
         FailureClass::Stopped => "stopped",
+        FailureClass::WriterUnresponsive => "writer_unresponsive",
         FailureClass::Other => "other",
     }
 }

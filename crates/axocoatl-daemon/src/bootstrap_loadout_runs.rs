@@ -4436,6 +4436,80 @@ mod tests {
         assert_ne!(real.class, FailureClass::Stopped);
     }
 
+    /// A writer the host stopped because its program went quiet is recorded
+    /// with that reason, and the run reads it back as its own class, whether
+    /// or not the program had reported usage: its not-covered entry says the
+    /// writer stopped responding, which the verdict and the exit code are
+    /// decided from. A program the host stopped for another reason keeps its
+    /// class.
+    #[test]
+    fn a_writer_stopped_for_going_quiet_is_recorded_as_unresponsive() {
+        use crate::session_control_plane::EvidenceValue;
+        use crate::session_dispatch::stall_reason;
+        use axocoatl_session::execution_content::HOST_STOPPED_PROGRAM;
+        use axocoatl_session::run_outcome::FailureClass;
+        let unknown = || EvidenceValue::Unknown {
+            reason: "No complete usage record is attached to the accepted output.".into(),
+        };
+        let stall = stall_reason(std::time::Duration::from_secs(15 * 60), 8);
+        assert_eq!(
+            stall,
+            "the writer stopped responding: its program made no model request, and awaited no \
+             response, for 15m (run.writer_idle_timeout), after 8 model requests"
+        );
+        let observe = |recorded: String| {
+            observation_from_control_plane(
+                &projection(
+                    "needs_attention",
+                    "failed",
+                    EvidenceValue::Available { value: recorded },
+                    unknown(),
+                ),
+                &[],
+                None,
+                &HashMap::new(),
+            )
+        };
+        for recorded in [
+            format!(
+                "Activation failed: LLM provider error: Streaming error: \
+                 {HOST_STOPPED_PROGRAM}{stall}"
+            ),
+            format!(
+                "Activation failed: LLM provider error: anthropic returned a response that \
+                 was refused: {HOST_STOPPED_PROGRAM}{stall}"
+            ),
+        ] {
+            let observed = observe(recorded.clone());
+            assert_eq!(observed.state, TurnState::NeedsAttention);
+            let failure = observed.nodes[0].generations[0].failure.clone().unwrap();
+            assert_eq!(
+                failure.class,
+                FailureClass::WriterUnresponsive,
+                "{recorded}"
+            );
+            assert_eq!(failure.message, recorded);
+            let not_covered =
+                crate::loadout::driver::scan_not_covered(std::slice::from_ref(&observed), false);
+            assert_eq!(not_covered.len(), 1);
+            assert_eq!(not_covered[0].class, FailureClass::WriterUnresponsive);
+            assert_eq!(not_covered[0].area, "writer");
+            assert_eq!(not_covered[0].detail, recorded);
+        }
+        let allowance = observe(format!(
+            "Activation failed: LLM provider error: Streaming error: {HOST_STOPPED_PROGRAM}it \
+             made 31 model requests and its grant allowed 30"
+        ));
+        assert_ne!(
+            allowance.nodes[0].generations[0]
+                .failure
+                .as_ref()
+                .unwrap()
+                .class,
+            FailureClass::WriterUnresponsive
+        );
+    }
+
     /// The fix re-smoke's interrupted run: the writer streamed part of an
     /// answer, the person pressed Ctrl-C, and the activation failed with
     /// its reserved output as evidence, so the projection's reason was the

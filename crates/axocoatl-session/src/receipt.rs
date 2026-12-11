@@ -1291,6 +1291,7 @@ fn verdict_words(verdict: RunVerdict) -> &'static str {
         RunVerdict::ChecksFailed => "checks failed",
         RunVerdict::NeedsAttention => "needs attention",
         RunVerdict::Interrupted => "interrupted",
+        RunVerdict::WriterUnresponsive => "writer stopped responding",
         RunVerdict::Error => "error",
     }
 }
@@ -2280,6 +2281,45 @@ mod tests {
             "Review by ollama:gpt-oss:20b: approved (passed), 1 of 2 rounds, 0 findings",
             "Files: 2 covered, 1 removed, as the required checks judged them",
             "  old.txt  removed",
+        ] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
+    }
+
+    /// A run whose writer stopped responding signs a receipt that says so:
+    /// the verdict and exit code survive signing and opening, and the
+    /// statement in words names them and the reason.
+    #[test]
+    fn a_receipt_for_an_unresponsive_writer_says_so() {
+        let key_pair = key(RFC8032_SEED);
+        let mut stalled = statement(public_key_of(&key_pair).signer());
+        stalled.predicate.verdict = RunVerdict::WriterUnresponsive;
+        stalled.predicate.exit_code = crate::run_outcome::exit_code::WRITER_UNRESPONSIVE;
+        stalled.predicate.attention = vec![
+            "The writer stopped responding: Axocoatl stopped writer after it made no model \
+             request for the configured time"
+                .into(),
+        ];
+        stalled.predicate.not_covered = NotCoveredFacts {
+            count: 1,
+            areas: vec!["writer".into()],
+        };
+        stalled.predicate.checks[0].state = "not_run".into();
+        stalled.predicate.checks[0].exit_code = None;
+        stalled.predicate.review = None;
+        let (envelope, payload) = sign_statement(&key_pair, &stalled).unwrap();
+        let recorded: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(recorded["predicate"]["verdict"], "writer_unresponsive");
+        assert_eq!(recorded["predicate"]["exit_code"], 8);
+        let read = opened(&envelope).unwrap();
+        assert_eq!(read.statement, stalled);
+        let text = describe(&read.statement).join("\n");
+        for needle in [
+            "Run run-00000000-0000-4000-8000-000000000001 (fix@1), verdict writer stopped \
+             responding, exit code 8",
+            "Not covered: 1 (writer)",
+            "Needs attention: The writer stopped responding: Axocoatl stopped writer after it \
+             made no model request for the configured time",
         ] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }

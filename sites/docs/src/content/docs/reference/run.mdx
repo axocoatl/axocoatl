@@ -337,10 +337,11 @@ and stops its Session's runtime, so nothing of it runs on. `GET /api/runs` lists
 | 5 | Infrastructure: Podman is not installed, has no machine, cannot start its machine or does not answer; Ollama is still busy after one retry, fails to load a model (HTTP 500) or stops answering while admission checks a model; the Session could not run under egress with the `hardened` workload (rootful Podman, `backend: e2b`); a recipe image was not built; the Session environment failed; OpenRouter's catalog could not be read for an e2e check; a provider failed when the Session started; or another daemon error. |
 | 6 | You interrupted the run. |
 | 7 | Busy: another run, or a Session's turn, holds the repository's Workspace, so the run was not admitted or its next turn could not start. Nothing is wrong with the run; run it again once that turn ends. The message names the Session and turn that hold the Workspace when they are known. |
+| 8 | The writer stopped responding: a Claude Code or Codex writer's program made no model request, and awaited no response, for [`run.writer_idle_timeout`](/reference/config/#run-defaults) (15 minutes unless your configuration says otherwise), so Axocoatl stopped it and the run ended without its result (new after 1.5.3). The verdict is `writer_unresponsive`; the first line under `attention` says so, and the writer's entry under not covered has the class `writer_unresponsive` with the reason. See [A writer that stops responding](/configure/external-agents/#a-writer-that-stops-responding). |
 
-When several of 1, 2, 5 and 6 apply, the code is the first of 5, 6, 1, 2 in that order,
-and 0 only when none does. Code 7 takes the place of 5 when the run could not go on only
-because the Workspace was held. Code 3 usually comes before a run starts, and also ends a
+When several of 1, 2, 5, 6 and 8 apply, the code is the first of 5, 6, 8, 1, 2 in that
+order, and 0 only when none does. Code 7 takes the place of 5 when the run could not go
+on only because the Workspace was held. Code 3 usually comes before a run starts, and also ends a
 started run whose loadout the daemon could not apply as written, such as budgets too small
 for its checks. Code 4 can come at any point, when the daemon stops answering. Nothing is
 a pass by default: a check that did not run, a review finding nobody answered and an area
@@ -357,6 +358,7 @@ case $? in
   1) echo "checks failed" ;;
   2) echo "needs a person" ;;
   7) echo "the Workspace is busy; run again later" ;;
+  8) echo "the writer stopped responding; run again" ;;
   *) echo "could not run" ;;
 esac
 ```
@@ -421,7 +423,7 @@ The JUnit file has one `testsuite` per kind of result, and a last one for the ve
 | A warning, such as the same-model reviewer | a property `axocoatl.warning.<code>` |
 | The run's notes | the `verdict` case's `<system-out>`, one `note: ` line each, whatever the verdict |
 | Usage | a property `axocoatl.usage`, worded as in the summary: a cost the run does not know is "cost unknown (reserved up to $X)", never a price, and a cost computed from reported tokens says "includes cost computed from reported tokens at list prices" |
-| The run's verdict | suite `run`, case `verdict`: a `<failure>` with the reasons when checks failed or the run needs attention, an `<error>` when it was interrupted or could not run (`type="busy"` when another run or Session held the Workspace, exit code 7), so a CI job that reads only JUnit still sees a run that did not pass. A run that was never admitted has only this case, an `<error>` of type `busy`, `usage` or `error`, with `axocoatl.loadout`, `axocoatl.verdict` (`error`) and `axocoatl.exit_code` and no run or Session id |
+| The run's verdict | suite `run`, case `verdict`: a `<failure>` with the reasons when checks failed or the run needs attention, an `<error>` when it was interrupted, its writer stopped responding (`type="writer_unresponsive"`, exit code 8) or it could not run (`type="busy"` when another run or Session held the Workspace, exit code 7), so a CI job that reads only JUnit still sees a run that did not pass. A run that was never admitted has only this case, an `<error>` of type `busy`, `usage` or `error`, with `axocoatl.loadout`, `axocoatl.verdict` (`error`) and `axocoatl.exit_code` and no run or Session id |
 
 Text is XML-escaped and control characters other than tab and newline are removed. Each
 message is at most 4 KiB and the file at most 8 MiB; cases beyond that are summarized in

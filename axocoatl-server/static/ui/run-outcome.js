@@ -61,6 +61,7 @@ const VERDICT = {
   checks_failed: ['Checks failed', 'fail'],
   needs_attention: ['Needs attention', 'attention'],
   interrupted: ['Interrupted', 'interrupted'],
+  writer_unresponsive: ['Writer stopped responding', 'attention'],
   error: ['Could not run', 'error'],
 };
 
