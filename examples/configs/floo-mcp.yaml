@@ -1,0 +1,41 @@
+# floo-mcp — build and run production web apps through the Floo MCP server
+#
+# The agent gets Floo's tools over remote MCP (Streamable HTTP): hosting,
+# Postgres, auth, scheduled jobs and storage for the apps it builds, managed
+# through Floo instead of local infrastructure. The LLM still runs wherever
+# the daemon does (here, local Ollama); only the Floo tools go remote.
+#
+# Prerequisites:
+#   - FLOO_KEY in your environment (a Floo API key; OAuth is also supported
+#     by the server for interactive clients)
+#   - ollama serve && ollama pull llama3.2   (or swap in any provider)
+# Run:
+#   export FLOO_KEY=...
+#   axocoatl validate examples/configs/floo-mcp.yaml
+#   axocoatl dev -c examples/configs/floo-mcp.yaml
+# Expected:
+#   the daemon connects to Floo's MCP server at startup and exposes its tools
+#   to the agent under qualified `mcp__floo__<tool>` names, alongside the
+#   built-in file tools. Ask the agent to build and deploy a small web app;
+#   Floo runs it in production with its database and sign-in managed for you.
+# Docs: https://getfloo.com/docs/guides/mcp
+
+agents:
+  - id: assistant
+    name: "Floo Assistant"
+    provider: ollama
+    model: llama3.2
+    system_prompt: "You build and run production web apps with Floo. Use the Floo MCP tools to create, deploy and manage apps, their Postgres databases, auth, scheduled jobs and storage."
+    tools: [read_file, list_dir, grep, glob, write_file, edit_file, bash]
+    depends_on: []
+
+mcp_servers:
+  - name: floo
+    transport: streamable_http
+    url: https://api.getfloo.com/mcp
+    headers:
+      Authorization: "Bearer ${FLOO_KEY}"   # ${VAR} is interpolated at load
+
+providers:
+  ollama:
+    base_url: "http://localhost:11434"
