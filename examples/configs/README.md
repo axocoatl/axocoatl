@@ -16,6 +16,7 @@ prerequisites, run command, and expected output.
 | [mcp-tools.yaml](mcp-tools.yaml) | 1 | a single MCP server (stdio transport) |
 | [event-webhooks.yaml](event-webhooks.yaml) | 1 | outbound event egress — a signed webhook on a Skill's `DeployFinished` event |
 | [e2b-backend.yaml](e2b-backend.yaml) | 1 | daemon-global E2B Cloud backend and template for ordinary Sessions |
+| [floo-mcp.yaml](floo-mcp.yaml) | 1 | Floo's remote MCP server (Streamable HTTP) for building and running production web apps |
 
 ## Running an example
 
@@ -30,7 +31,8 @@ axocoatl dev -c examples/configs/research-pipeline.yaml
 Most examples need a local Ollama (`ollama serve && ollama pull llama3.2`) — no
 cloud API key required. The `mcp-tools` example additionally needs `npx` on your
 PATH for the filesystem MCP server. The `event-webhooks` example reads
-`WEBHOOK_SECRET` from the environment to sign its deliveries.
+`WEBHOOK_SECRET` from the environment to sign its deliveries. The `floo-mcp`
+example reads `FLOO_KEY` from the environment for its Authorization header.
 
 The `local-only` recipe disables Session container networking. That blocks
 in-container readiness provisioning and setup downloads: select an image that
